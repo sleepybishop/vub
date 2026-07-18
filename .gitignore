@@ -1,0 +1,23 @@
+# Object files and libraries
+*.o
+*.a
+*.so
+*.dylib
+
+# Compiled Binaries
+src/vub_server
+src/vub_tool
+src/vub_bench
+src/vub_test_sequence
+src/vub_test_features
+src/vub_test_ekg
+
+# Test and runtime generated files
+*.bin
+*.sock
+temp_test_bpe.txt
+test_video.mp4
+
+# OS metadata
+.DS_Store
+Thumbs.db
