@@ -22,7 +22,7 @@ ENGINE_OBJS = \
     deps/augments/src/max_subarray.o \
     deps/augments/src/hash_tree.o
 
-TARGETS = src/vub_server src/vub_tool src/vub_bench src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency
+TARGETS = src/vub_server src/vub_tool src/vub_bench src/vub_bench_matrix src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency src/vub_test_search
 
 all: $(TARGETS)
 
@@ -44,6 +44,9 @@ deps/vex/libvex.a:
 src/vub_bench: src/vub_bench.o $(ENGINE_OBJS) $(DEPS_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
+src/vub_bench_matrix: src/vub_bench_matrix.o $(ENGINE_OBJS) $(DEPS_OBJS)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
 src/vub_test_sequence: src/vub_test_sequence.o $(ENGINE_OBJS) $(DEPS_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
@@ -59,11 +62,14 @@ src/vub_test_robustness: src/vub_test_robustness.o $(ENGINE_OBJS) $(DEPS_OBJS)
 src/vub_test_concurrency: src/vub_test_concurrency.o $(ENGINE_OBJS) $(DEPS_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
+src/vub_test_search: src/vub_test_search.o $(ENGINE_OBJS) $(DEPS_OBJS)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
 indent:
 	clang-format -i src/*.c src/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h 2>/dev/null || true
 
 clean:
-	rm -f src/*.o src/vub_server src/vub_tool src/vub_bench src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency
+	rm -f src/*.o src/vub_server src/vub_tool src/vub_bench src/vub_bench_matrix src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency src/vub_test_search
 	rm -f src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d deps/augments/src/*.d
 	rm -f deps/picoev/*.o deps/inih/*.o deps/cmsgpack/*.o deps/augments/src/*.o
 	$(MAKE) -C deps/vex clean

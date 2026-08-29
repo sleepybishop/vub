@@ -9,11 +9,13 @@
 src/vub_server
 src/vub_tool
 src/vub_bench
+src/vub_bench_matrix
 src/vub_test_sequence
 src/vub_test_features
 src/vub_test_ekg
 src/vub_test_robustness
 src/vub_test_concurrency
+src/vub_test_search
 
 # Test and runtime generated files
 *.bin
