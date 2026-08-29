@@ -65,11 +65,48 @@ static int vub_inv_node_cmp(struct vub_inverted_node *a,
 /* Generate code for the Inverted Tree */
 RB_GENERATE(vub_inv_tree, vub_inverted_node, link, vub_inv_node_cmp)
 
+#define VUB_ENTRY_BLOCK_SIZE 1024
+
+typedef struct vub_entry_block {
+  size_t references;
+  vub_entry_t *entries[VUB_ENTRY_BLOCK_SIZE];
+} vub_entry_block_t;
+
+typedef struct {
+  const char *tag;
+  int entry_idx;
+  int segment_idx;
+} vub_tag_posting_t;
+
+typedef struct vub_hnsw_index {
+  size_t references;
+  vub_graph_node_t *nodes;
+  int node_count;
+  int node_capacity;
+  uint16_t *neighbor_counts;
+  int *neighbors;
+  float *build_neighbor_scores;
+  size_t layer_slots;
+  int entry_point;
+  int max_level;
+  int indexed_entries;
+  vub_tag_posting_t *tag_postings;
+  int tag_posting_count;
+} vub_hnsw_index_t;
+
+typedef struct vub_inv_snapshot {
+  size_t references;
+  struct vub_inv_tree tree;
+} vub_inv_snapshot_t;
+
 typedef struct vub_read_view {
   int current_count;
   vub_metric_t metric;
-  vub_entry_t **entries;
+  vub_entry_block_t **entry_blocks;
+  int entry_block_count;
+  vub_inv_snapshot_t *inv_snapshot;
   struct vub_inv_tree inv_tree_head;
+  vub_hnsw_index_t *hnsw_index;
   vub_graph_node_t *graph_nodes;
   int graph_nodes_count;
   int graph_nodes_capacity;
@@ -81,14 +118,34 @@ typedef struct vub_read_view {
   int hnsw_m;
   int hnsw_ef_construction;
   int hnsw_ef_search;
+  int hnsw_indexed_entries;
+  int hnsw_delta_nodes;
   vub_indices_t *indices;
 } vub_read_view_t;
 
-static int vub_publish_read_view(vub_ctx_t *ctx);
+static int vub_publish_read_view(vub_ctx_t *ctx, int append_only,
+                                 int force_compact);
 static int vub_publish_read_view_data(vub_ctx_t *ctx, vub_entry_t **entries,
-                                      int entry_count, vub_metric_t metric);
+                                      int entry_count, vub_metric_t metric,
+                                      int append_only, int force_compact);
 static void vub_read_view_free(void *ptr);
 static void vub_hnsw_thread_cleanup(void);
+static vub_entry_t *vub_view_entry_at(const vub_read_view_t *view, int index);
+
+static vub_entry_t *vub_entry_at(const vub_ctx_t *ctx, int index) {
+  if (!ctx || index < 0 || index >= ctx->current_count) {
+    return NULL;
+  }
+  if (ctx->entry_blocks) {
+    int block = index / VUB_ENTRY_BLOCK_SIZE;
+    int offset = index % VUB_ENTRY_BLOCK_SIZE;
+    if (block >= ctx->entry_block_count || !ctx->entry_blocks[block]) {
+      return NULL;
+    }
+    return ctx->entry_blocks[block]->entries[offset];
+  }
+  return ctx->entries[index];
+}
 
 /* Bind query code to the one immutable state captured by urcu_read_lock().
  * Only read-only scalar/pointer fields are initialized; synchronization
@@ -104,7 +161,9 @@ static vub_ctx_t *vub_bind_read_view(vub_ctx_t *owner, vub_ctx_t *bound) {
   bound->metric = view->metric;
   bound->projection_vectors = owner->projection_vectors;
   bound->current_count = view->current_count;
-  bound->entries = view->entries;
+  bound->entry_blocks = view->entry_blocks;
+  bound->entry_block_count = view->entry_block_count;
+  bound->hnsw_index = view->hnsw_index;
   bound->inv_tree_head = view->inv_tree_head;
   bound->graph_nodes = view->graph_nodes;
   bound->graph_nodes_count = view->graph_nodes_count;
@@ -117,6 +176,9 @@ static vub_ctx_t *vub_bind_read_view(vub_ctx_t *owner, vub_ctx_t *bound) {
   bound->hnsw_m = view->hnsw_m;
   bound->hnsw_ef_construction = view->hnsw_ef_construction;
   bound->hnsw_ef_search = view->hnsw_ef_search;
+  bound->hnsw_delta_limit = owner->hnsw_delta_limit;
+  bound->hnsw_indexed_entries = view->hnsw_indexed_entries;
+  bound->hnsw_delta_nodes = view->hnsw_delta_nodes;
   bound->indices = view->indices;
   return bound;
 }
@@ -195,6 +257,7 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       config->hnsw_m == 1 || config->hnsw_m > 64 ||
       config->hnsw_ef_construction < 0 || config->hnsw_ef_construction > 4096 ||
       config->hnsw_ef_search < 0 || config->hnsw_ef_search > 4096 ||
+      config->hnsw_delta_limit < 0 || config->hnsw_delta_limit > 1048576 ||
       (config->hnsw_m > 0 && config->hnsw_ef_construction > 0 &&
        config->hnsw_ef_construction < config->hnsw_m) ||
       (size_t)config->dimension > SIZE_MAX / sizeof(float) ||
@@ -220,6 +283,8 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   }
   ctx->hnsw_ef_search =
       config->hnsw_ef_search > 0 ? config->hnsw_ef_search : 64;
+  ctx->hnsw_delta_limit =
+      config->hnsw_delta_limit > 0 ? config->hnsw_delta_limit : 4096;
   ctx->hnsw_entry_point = -1;
   ctx->hnsw_max_level = -1;
   ctx->mapped_data = NULL;
@@ -364,7 +429,7 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
     return NULL;
   }
 
-  if (vub_publish_read_view(ctx) != 0) {
+  if (vub_publish_read_view(ctx, 0, 0) != 0) {
     vub_destroy(ctx);
     return NULL;
   }
@@ -377,13 +442,17 @@ vub_entry_t *vub_find(vub_ctx_t *ctx, const char *id) {
   if (!ctx || !id) {
     return NULL;
   }
-  vub_read_view_t *view = (vub_read_view_t *)urcu_current_state(&ctx->rcu);
-  vub_entry_t **entries = view ? view->entries : ctx->entries;
+  vub_read_view_t *view =
+      ctx->entry_blocks ? NULL
+                        : (vub_read_view_t *)urcu_current_state(&ctx->rcu);
   int entry_count = view ? view->current_count : ctx->current_count;
   int i;
   for (i = 0; i < entry_count; i++) {
-    if (strcmp(entries[i]->id, id) == 0) {
-      return entries[i];
+    vub_entry_t *entry =
+        view ? vub_view_entry_at(view, i)
+             : (ctx->entry_blocks ? vub_entry_at(ctx, i) : ctx->entries[i]);
+    if (entry && strcmp(entry->id, id) == 0) {
+      return entry;
     }
   }
   return NULL;
@@ -446,9 +515,16 @@ static void vub_clear_postings_for_id(vub_ctx_t *ctx, const char *id) {
   }
 }
 
+static vub_entry_t *vub_find_writer(vub_ctx_t *ctx, const char *id) {
+  vub_entry_t query;
+  memset(&query, 0, sizeof(query));
+  query.id = (char *)id;
+  return RB_FIND(vub_tree, &ctx->tree_head, &query);
+}
+
 /* Internal helper to delete an entry (assumes wrlock is already held) */
 static int vub_delete_internal(vub_ctx_t *ctx, const char *id) {
-  vub_entry_t *entry = vub_find(ctx, id);
+  vub_entry_t *entry = vub_find_writer(ctx, id);
   if (entry) {
     RB_REMOVE(vub_tree, &ctx->tree_head, entry);
     vub_clear_postings_for_id(ctx, id);
@@ -504,7 +580,7 @@ int vub_insert_segments(vub_ctx_t *ctx, const char *id,
 
   pthread_mutex_lock(&ctx->writer_mutex);
 
-  vub_entry_t *old_entry = vub_find(ctx, id);
+  vub_entry_t *old_entry = vub_find_writer(ctx, id);
   int was_update = old_entry != NULL;
 
   if (!was_update && ctx->current_count >= ctx->max_entries) {
@@ -602,7 +678,8 @@ int vub_insert_segments(vub_ctx_t *ctx, const char *id,
     }
   }
 
-  if (ret >= 0 && vub_publish_read_view(ctx) != 0) {
+  if (ret >= 0 && !ctx->bulk_loading &&
+      vub_publish_read_view(ctx, !was_update, was_update) != 0) {
     vub_delete_internal(ctx, id);
     vub_restore_entry_internal(ctx, old_entry);
     ret = -2;
@@ -618,15 +695,65 @@ int vub_delete(vub_ctx_t *ctx, const char *id) {
     return -2;
   }
   pthread_mutex_lock(&ctx->writer_mutex);
-  vub_entry_t *old_entry = vub_find(ctx, id);
+  vub_entry_t *old_entry = vub_find_writer(ctx, id);
   int ret = vub_delete_internal(ctx, id);
-  if (ret == 0 && vub_publish_read_view(ctx) != 0) {
+  if (ret == 0 && !ctx->bulk_loading && vub_publish_read_view(ctx, 0, 1) != 0) {
     vub_restore_entry_internal(ctx, old_entry);
     ret = -2;
   }
   pthread_mutex_unlock(&ctx->writer_mutex);
   urcu_gc(&ctx->rcu);
   return ret;
+}
+
+int vub_begin_bulk_load(vub_ctx_t *ctx) {
+  if (!ctx) {
+    return -1;
+  }
+  pthread_mutex_lock(&ctx->writer_mutex);
+  if (ctx->bulk_loading) {
+    pthread_mutex_unlock(&ctx->writer_mutex);
+    return -1;
+  }
+  ctx->bulk_loading = 1;
+  pthread_mutex_unlock(&ctx->writer_mutex);
+  return 0;
+}
+
+int vub_end_bulk_load(vub_ctx_t *ctx) {
+  if (!ctx) {
+    return -1;
+  }
+  pthread_mutex_lock(&ctx->writer_mutex);
+  if (!ctx->bulk_loading) {
+    pthread_mutex_unlock(&ctx->writer_mutex);
+    return -1;
+  }
+  int result = vub_publish_read_view(ctx, 0, 1) == 0 ? 0 : -2;
+  if (result == 0) {
+    ctx->bulk_loading = 0;
+  }
+  pthread_mutex_unlock(&ctx->writer_mutex);
+  urcu_gc(&ctx->rcu);
+  return result;
+}
+
+/* Rebuild the immutable HNSW base from the current live entries. This is the
+ * explicit bulk-load/maintenance boundary; readers continue using the prior
+ * generation until the new base is atomically published. */
+int vub_compact_index(vub_ctx_t *ctx) {
+  if (!ctx) {
+    return -1;
+  }
+  pthread_mutex_lock(&ctx->writer_mutex);
+  if (ctx->bulk_loading) {
+    pthread_mutex_unlock(&ctx->writer_mutex);
+    return -3;
+  }
+  int result = vub_publish_read_view(ctx, 0, 1) == 0 ? 0 : -2;
+  pthread_mutex_unlock(&ctx->writer_mutex);
+  urcu_gc(&ctx->rcu);
+  return result;
 }
 
 /* Helper structures for sorting search results */
@@ -765,6 +892,61 @@ typedef struct {
 } vub_scratchpad_t;
 
 static __thread vub_scratchpad_t t_scratchpad = {NULL, NULL, 0};
+static pthread_key_t vub_scratchpad_key;
+static pthread_once_t vub_scratchpad_key_once = PTHREAD_ONCE_INIT;
+static int vub_scratchpad_key_status;
+static int vub_scratchpad_key_ready;
+
+static void vub_scratchpad_destroy(vub_scratchpad_t *scratchpad) {
+  free(scratchpad->scores);
+  free(scratchpad->candidates);
+  memset(scratchpad, 0, sizeof(*scratchpad));
+}
+
+static void vub_scratchpad_destructor(void *opaque) {
+  vub_scratchpad_destroy((vub_scratchpad_t *)opaque);
+}
+
+static void vub_scratchpad_make_key(void) {
+  vub_scratchpad_key_status =
+      pthread_key_create(&vub_scratchpad_key, vub_scratchpad_destructor);
+  vub_scratchpad_key_ready = vub_scratchpad_key_status == 0;
+}
+
+static int vub_scratchpad_ensure(int required) {
+  if (required <= 0) {
+    return 0;
+  }
+  if (pthread_once(&vub_scratchpad_key_once, vub_scratchpad_make_key) != 0 ||
+      vub_scratchpad_key_status != 0) {
+    return -1;
+  }
+  if (t_scratchpad.capacity >= required) {
+    return 0;
+  }
+  int capacity = required > 1000 ? required : 1000;
+  if (required > 1000 && required <= INT_MAX / 2) {
+    capacity = required * 2;
+  }
+  temp_score_t *scores = malloc((size_t)capacity * sizeof(*scores));
+  coarse_candidate_t *candidates =
+      malloc((size_t)capacity * sizeof(*candidates));
+  if (!scores || !candidates) {
+    free(scores);
+    free(candidates);
+    return -1;
+  }
+  free(t_scratchpad.scores);
+  free(t_scratchpad.candidates);
+  t_scratchpad.scores = scores;
+  t_scratchpad.candidates = candidates;
+  t_scratchpad.capacity = capacity;
+  if (pthread_setspecific(vub_scratchpad_key, &t_scratchpad) != 0) {
+    vub_scratchpad_destroy(&t_scratchpad);
+    return -1;
+  }
+  return 0;
+}
 
 static int vub_valid_query_args(vub_ctx_t *ctx, const float *query_vector,
                                 int top_k, vub_query_result_t *results) {
@@ -852,7 +1034,7 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
   /* Count total segments in database */
   int total_segments = 0;
   for (i = 0; i < ctx->current_count; i++) {
-    total_segments += ctx->entries[i]->segment_count;
+    total_segments += vub_entry_at(ctx, i)->segment_count;
   }
 
   if (total_segments == 0) {
@@ -860,27 +1042,9 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     return 0;
   }
 
-  /* Resize the thread-local contention-free scratchpad if needed */
-  if (t_scratchpad.capacity < total_segments) {
-    int new_capacity = total_segments > 1000 ? total_segments : 1000;
-    if (total_segments > 1000 && total_segments <= INT_MAX / 2) {
-      new_capacity = total_segments * 2;
-    }
-    temp_score_t *new_scores =
-        malloc((size_t)new_capacity * sizeof(*new_scores));
-    coarse_candidate_t *new_candidates =
-        malloc((size_t)new_capacity * sizeof(*new_candidates));
-    if (!new_scores || !new_candidates) {
-      free(new_scores);
-      free(new_candidates);
-      urcu_read_unlock(&ctx->rcu);
-      return -2; /* OOM */
-    }
-    free(t_scratchpad.scores);
-    free(t_scratchpad.candidates);
-    t_scratchpad.scores = new_scores;
-    t_scratchpad.candidates = new_candidates;
-    t_scratchpad.capacity = new_capacity;
+  if (vub_scratchpad_ensure(total_segments) != 0) {
+    urcu_read_unlock(&ctx->rcu);
+    return -2;
   }
 
   /* Compute query coarse LSH signature */
@@ -893,8 +1057,9 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     /* Scan all segments of all entries exactly */
     int idx = 0;
     for (i = 0; i < ctx->current_count; i++) {
-      for (s = 0; s < ctx->entries[i]->segment_count; s++) {
-        vub_segment_t *seg = &ctx->entries[i]->segments[s];
+      vub_entry_t *entry = vub_entry_at(ctx, i);
+      for (s = 0; s < entry->segment_count; s++) {
+        vub_segment_t *seg = &entry->segments[s];
         if (filter_tag && filter_tag[0] != '\0') {
           if (strcmp(seg->tag, filter_tag) != 0) {
             continue;
@@ -931,9 +1096,9 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     for (i = 0; i < count; i++) {
       int entry_idx = scores[i].entry_idx;
       int seg_idx = scores[i].segment_idx;
-      vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+      vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-      vub_entry_t *entry = ctx->entries[entry_idx];
+      vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
       if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                   entry->metadata_size) != 0) {
         count = i;
@@ -956,8 +1121,9 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     /* 1st Pass: Compute Hamming distance of coarse LSH signatures */
     int idx = 0;
     for (i = 0; i < ctx->current_count; i++) {
-      for (s = 0; s < ctx->entries[i]->segment_count; s++) {
-        vub_segment_t *seg = &ctx->entries[i]->segments[s];
+      vub_entry_t *entry = vub_entry_at(ctx, i);
+      for (s = 0; s < entry->segment_count; s++) {
+        vub_segment_t *seg = &entry->segments[s];
         if (filter_tag && filter_tag[0] != '\0') {
           if (strcmp(seg->tag, filter_tag) != 0) {
             continue;
@@ -993,7 +1159,7 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     for (i = 0; i < m; i++) {
       int entry_idx = candidates[i].entry_idx;
       int seg_idx = candidates[i].segment_idx;
-      vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+      vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
       scores[i].entry_idx = entry_idx;
       scores[i].segment_idx = seg_idx;
       float *vector = seg->vector;
@@ -1015,9 +1181,9 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     for (i = 0; i < count; i++) {
       int entry_idx = scores[i].entry_idx;
       int seg_idx = scores[i].segment_idx;
-      vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+      vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-      vub_entry_t *entry = ctx->entries[entry_idx];
+      vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
       if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                   entry->metadata_size) != 0) {
         count = i;
@@ -1087,7 +1253,7 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
   int total_segments = 0;
   int e;
   for (e = 0; e < ctx->current_count; e++) {
-    total_segments += ctx->entries[e]->segment_count;
+    total_segments += vub_entry_at(ctx, e)->segment_count;
   }
 
   if (total_segments == 0) {
@@ -1095,17 +1261,17 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
     return 0;
   }
 
-  temp_score_t *scores = malloc(total_segments * sizeof(temp_score_t));
-  if (!scores) {
+  if (vub_scratchpad_ensure(total_segments) != 0) {
     urcu_read_unlock(&ctx->rcu);
     return -2;
   }
+  temp_score_t *scores = t_scratchpad.scores;
 
   int idx = 0;
   int early_terminated = 0;
 
   for (e = ctx->current_count - 1; e >= 0; e--) {
-    vub_entry_t *entry = ctx->entries[e];
+    vub_entry_t *entry = vub_entry_at(ctx, e);
 
     int s;
     for (s = entry->segment_count - 1; s >= 0; s--) {
@@ -1144,7 +1310,6 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
 
   int matching_segments = idx;
   if (matching_segments == 0) {
-    free(scores);
     urcu_read_unlock(&ctx->rcu);
     return 0;
   }
@@ -1153,9 +1318,9 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < count; i++) {
     int entry_idx = scores[i].entry_idx;
     int seg_idx = scores[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                 entry->metadata_size) != 0) {
       count = i;
@@ -1172,7 +1337,6 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
     results[i].end_col = seg->end_col;
   }
 
-  free(scores);
   urcu_read_unlock(&ctx->rcu);
   return count;
 }
@@ -1218,7 +1382,7 @@ int vub_save(vub_ctx_t *ctx, const char *filepath) {
 
   /* Write entries, segments, and sparse fingerprints */
   for (i = 0; i < ctx->current_count; i++) {
-    vub_entry_t *entry = ctx->entries[i];
+    vub_entry_t *entry = vub_entry_at(ctx, i);
     int id_len = strlen(entry->id);
     if (!vub_write_bytes(f, &id_len, sizeof(id_len)) ||
         !vub_write_bytes(f, entry->id, (size_t)id_len) ||
@@ -1574,7 +1738,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   }
 
   if (vub_publish_read_view_data(ctx, new_entries, loaded_count,
-                                 (vub_metric_t)metric) != 0) {
+                                 (vub_metric_t)metric, 0, 1) != 0) {
     goto load_failed;
   }
 
@@ -1642,16 +1806,10 @@ void vub_destroy(vub_ctx_t *ctx) {
   urcu_unregister_thread(&ctx->rcu);
   urcu_destroy(&ctx->rcu);
 
-  /* Clean up thread-local scratchpad */
-  if (t_scratchpad.scores) {
-    free(t_scratchpad.scores);
-    t_scratchpad.scores = NULL;
+  vub_scratchpad_destroy(&t_scratchpad);
+  if (vub_scratchpad_key_ready) {
+    pthread_setspecific(vub_scratchpad_key, NULL);
   }
-  if (t_scratchpad.candidates) {
-    free(t_scratchpad.candidates);
-    t_scratchpad.candidates = NULL;
-  }
-  t_scratchpad.capacity = 0;
   vub_hnsw_thread_cleanup();
   if (ctx->graph_nodes) {
     free(ctx->graph_nodes);
@@ -1685,7 +1843,7 @@ int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
 
   pthread_mutex_lock(&ctx->writer_mutex);
 
-  vub_entry_t *old_entry = vub_find(ctx, id);
+  vub_entry_t *old_entry = vub_find_writer(ctx, id);
   int was_update = old_entry != NULL;
 
   if (!was_update && ctx->current_count >= ctx->max_entries) {
@@ -1739,7 +1897,8 @@ int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
     }
   }
 
-  if (ret >= 0 && vub_publish_read_view(ctx) != 0) {
+  if (ret >= 0 && !ctx->bulk_loading &&
+      vub_publish_read_view(ctx, !was_update, was_update) != 0) {
     vub_delete_internal(ctx, id);
     vub_restore_entry_internal(ctx, old_entry);
     ret = -2;
@@ -2051,7 +2210,7 @@ int vub_append_segment(vub_ctx_t *ctx, const char *id,
   RB_INSERT(vub_tree, &ctx->tree_head, replacement);
   ctx->entries[entry_idx] = replacement;
 
-  if (vub_publish_read_view(ctx) != 0) {
+  if (!ctx->bulk_loading && vub_publish_read_view(ctx, 0, 1) != 0) {
     RB_REMOVE(vub_tree, &ctx->tree_head, replacement);
     RB_INSERT(vub_tree, &ctx->tree_head, entry);
     ctx->entries[entry_idx] = entry;
@@ -2089,7 +2248,7 @@ int vub_query_sliced_lsh(vub_ctx_t *ctx, const float *query_vector,
   int total_segments = 0;
   int e;
   for (e = 0; e < ctx->current_count; e++) {
-    total_segments += ctx->entries[e]->segment_count;
+    total_segments += vub_entry_at(ctx, e)->segment_count;
   }
 
   if (total_segments == 0) {
@@ -2107,7 +2266,7 @@ int vub_query_sliced_lsh(vub_ctx_t *ctx, const float *query_vector,
   int idx = 0;
 
   for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = ctx->entries[e];
+    vub_entry_t *entry = vub_entry_at(ctx, e);
 
     int s;
     for (s = 0; s < entry->segment_count; s++) {
@@ -2163,9 +2322,9 @@ int vub_query_sliced_lsh(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < count; i++) {
     int entry_idx = scores[i].entry_idx;
     int seg_idx = scores[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                 entry->metadata_size) != 0) {
       count = i;
@@ -2235,7 +2394,7 @@ int vub_query_pooled_coarse(vub_ctx_t *ctx, const float *query_vector,
   int total_segments = 0;
   int e;
   for (e = 0; e < ctx->current_count; e++) {
-    total_segments += ctx->entries[e]->segment_count;
+    total_segments += vub_entry_at(ctx, e)->segment_count;
   }
 
   if (total_segments == 0) {
@@ -2274,7 +2433,7 @@ int vub_query_pooled_coarse(vub_ctx_t *ctx, const float *query_vector,
   /* Coarse Pass: compute similarity on pooled vectors */
   int idx = 0;
   for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = ctx->entries[e];
+    vub_entry_t *entry = vub_entry_at(ctx, e);
 
     int s;
     for (s = 0; s < entry->segment_count; s++) {
@@ -2343,7 +2502,7 @@ int vub_query_pooled_coarse(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < m; i++) {
     int entry_idx = scores[i].entry_idx;
     int seg_idx = scores[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
     float exact_sim = 0.0f;
     if (ctx->metric == VUB_METRIC_COSINE) {
@@ -2367,9 +2526,9 @@ int vub_query_pooled_coarse(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < count; i++) {
     int entry_idx = fine_scores[i].entry_idx;
     int seg_idx = fine_scores[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                 entry->metadata_size) != 0) {
       count = i;
@@ -2397,13 +2556,15 @@ int vub_query_pooled_coarse(vub_ctx_t *ctx, const float *query_vector,
 typedef struct {
   int node;
   float score;
-  unsigned char expanded;
 } vub_graph_candidate_t;
 
 typedef struct {
   vub_graph_candidate_t *candidates;
+  vub_graph_candidate_t *frontier;
   temp_score_t *scores;
   int candidate_capacity;
+  int frontier_capacity;
+  int score_capacity;
   uint32_t *visited_keys;
   uint32_t *visited_stamps;
   size_t visited_capacity;
@@ -2413,12 +2574,15 @@ typedef struct {
 typedef struct {
   vub_ctx_t *owner;
   vub_metric_t metric;
-  vub_entry_t **entries;
+  vub_entry_block_t **entry_blocks;
+  int entry_block_count;
   vub_graph_node_t *nodes;
   int node_count;
   uint16_t *neighbor_counts;
   int *neighbors;
+  float *neighbor_scores;
   int m;
+  int m0;
 } vub_hnsw_graph_t;
 
 #define VUB_HNSW_MAX_LEVEL 31
@@ -2446,14 +2610,20 @@ static float vub_hnsw_vectors_score(vub_hnsw_graph_t *graph, const float *left,
 
 static const float *vub_hnsw_node_vector(vub_hnsw_graph_t *graph, int node) {
   vub_graph_node_t *metadata = &graph->nodes[node];
-  return graph->entries[metadata->entry_idx]
+  int block = metadata->entry_idx / VUB_ENTRY_BLOCK_SIZE;
+  int offset = metadata->entry_idx % VUB_ENTRY_BLOCK_SIZE;
+  return graph->entry_blocks[block]
+      ->entries[offset]
       ->segments[metadata->segment_idx]
       .vector;
 }
 
 static float vub_hnsw_node_norm(vub_hnsw_graph_t *graph, int node) {
   vub_graph_node_t *metadata = &graph->nodes[node];
-  return graph->entries[metadata->entry_idx]
+  int block = metadata->entry_idx / VUB_ENTRY_BLOCK_SIZE;
+  int offset = metadata->entry_idx % VUB_ENTRY_BLOCK_SIZE;
+  return graph->entry_blocks[block]
+      ->entries[offset]
       ->segments[metadata->segment_idx]
       .vector_norm;
 }
@@ -2493,27 +2663,39 @@ static size_t vub_hnsw_next_power_of_two(size_t value) {
 }
 
 static int vub_hnsw_workspace_init(vub_hnsw_workspace_t *workspace, int ef,
-                                   int m) {
+                                   int m, int score_capacity) {
   memset(workspace, 0, sizeof(*workspace));
-  if (ef <= 0 || m <= 0 ||
-      (size_t)ef > SIZE_MAX / sizeof(*workspace->candidates)) {
+  if (ef <= 0 || m <= 0 || score_capacity < ef ||
+      (size_t)ef + 1 > SIZE_MAX / sizeof(*workspace->candidates) ||
+      (size_t)score_capacity > SIZE_MAX / sizeof(*workspace->scores) ||
+      (size_t)ef > SIZE_MAX / (size_t)(m + 1)) {
     return -1;
   }
-  size_t visited_target = (size_t)ef * (size_t)(m + 1) * 2;
+  size_t frontier_capacity = (size_t)ef * (size_t)(m + 1);
+  if (frontier_capacity > (size_t)INT_MAX ||
+      frontier_capacity > SIZE_MAX / sizeof(*workspace->frontier)) {
+    return -1;
+  }
+  size_t visited_target = frontier_capacity * 2;
   size_t visited_capacity = vub_hnsw_next_power_of_two(visited_target);
   if (visited_capacity == 0 ||
       visited_capacity > SIZE_MAX / sizeof(*workspace->visited_keys)) {
     return -1;
   }
-  workspace->candidates = malloc((size_t)ef * sizeof(*workspace->candidates));
-  workspace->scores = malloc((size_t)ef * sizeof(*workspace->scores));
+  workspace->candidates =
+      malloc(((size_t)ef + 1) * sizeof(*workspace->candidates));
+  workspace->frontier =
+      malloc(frontier_capacity * sizeof(*workspace->frontier));
+  workspace->scores =
+      malloc((size_t)score_capacity * sizeof(*workspace->scores));
   workspace->visited_keys =
       malloc(visited_capacity * sizeof(*workspace->visited_keys));
   workspace->visited_stamps =
       calloc(visited_capacity, sizeof(*workspace->visited_stamps));
-  if (!workspace->candidates || !workspace->scores ||
+  if (!workspace->candidates || !workspace->frontier || !workspace->scores ||
       !workspace->visited_keys || !workspace->visited_stamps) {
     free(workspace->candidates);
+    free(workspace->frontier);
     free(workspace->scores);
     free(workspace->visited_keys);
     free(workspace->visited_stamps);
@@ -2521,6 +2703,8 @@ static int vub_hnsw_workspace_init(vub_hnsw_workspace_t *workspace, int ef,
     return -1;
   }
   workspace->candidate_capacity = ef;
+  workspace->frontier_capacity = (int)frontier_capacity;
+  workspace->score_capacity = score_capacity;
   workspace->visited_capacity = visited_capacity;
   workspace->generation = 1;
   return 0;
@@ -2528,6 +2712,7 @@ static int vub_hnsw_workspace_init(vub_hnsw_workspace_t *workspace, int ef,
 
 static void vub_hnsw_workspace_destroy(vub_hnsw_workspace_t *workspace) {
   free(workspace->candidates);
+  free(workspace->frontier);
   free(workspace->scores);
   free(workspace->visited_keys);
   free(workspace->visited_stamps);
@@ -2568,7 +2753,65 @@ static uint16_t *vub_hnsw_count(vub_hnsw_graph_t *graph, int node, int layer) {
 
 static int *vub_hnsw_links(vub_hnsw_graph_t *graph, int node, int layer) {
   return &graph->neighbors[(graph->nodes[node].layer_offset + (size_t)layer) *
-                           (size_t)graph->m];
+                           (size_t)graph->m0];
+}
+
+static float *vub_hnsw_link_scores(vub_hnsw_graph_t *graph, int node,
+                                   int layer) {
+  return graph->neighbor_scores
+             ? &graph->neighbor_scores[(graph->nodes[node].layer_offset +
+                                        (size_t)layer) *
+                                       (size_t)graph->m0]
+             : NULL;
+}
+
+static int vub_hnsw_heap_precedes(vub_metric_t metric,
+                                  vub_graph_candidate_t left,
+                                  vub_graph_candidate_t right, int best_first) {
+  return best_first ? vub_graph_score_better(metric, left.score, right.score)
+                    : vub_graph_score_better(metric, right.score, left.score);
+}
+
+static void vub_hnsw_heap_push(vub_graph_candidate_t *heap, int *count,
+                               vub_graph_candidate_t item, vub_metric_t metric,
+                               int best_first) {
+  int child = (*count)++;
+  while (child > 0) {
+    int parent = (child - 1) / 2;
+    if (!vub_hnsw_heap_precedes(metric, item, heap[parent], best_first)) {
+      break;
+    }
+    heap[child] = heap[parent];
+    child = parent;
+  }
+  heap[child] = item;
+}
+
+static vub_graph_candidate_t vub_hnsw_heap_pop(vub_graph_candidate_t *heap,
+                                               int *count, vub_metric_t metric,
+                                               int best_first) {
+  vub_graph_candidate_t root = heap[0];
+  vub_graph_candidate_t tail = heap[--(*count)];
+  int parent = 0;
+  while (parent < *count) {
+    int child = parent * 2 + 1;
+    if (child >= *count) {
+      break;
+    }
+    if (child + 1 < *count && vub_hnsw_heap_precedes(metric, heap[child + 1],
+                                                     heap[child], best_first)) {
+      child++;
+    }
+    if (!vub_hnsw_heap_precedes(metric, heap[child], tail, best_first)) {
+      break;
+    }
+    heap[parent] = heap[child];
+    parent = child;
+  }
+  if (*count > 0) {
+    heap[parent] = tail;
+  }
+  return root;
 }
 
 static int vub_hnsw_search_layer(vub_hnsw_graph_t *graph,
@@ -2581,28 +2824,26 @@ static int vub_hnsw_search_layer(vub_hnsw_graph_t *graph,
   }
   vub_hnsw_workspace_reset(workspace);
   vub_hnsw_mark_visited(workspace, entry_point);
-  int count = 1;
-  workspace->candidates[0] = (vub_graph_candidate_t){
+  vub_graph_candidate_t initial = (vub_graph_candidate_t){
       .node = entry_point,
       .score =
           vub_hnsw_node_score(graph, query_vector, query_norm, entry_point)};
+  int result_count = 0;
+  int frontier_count = 0;
+  vub_hnsw_heap_push(workspace->candidates, &result_count, initial,
+                     graph->metric, 0);
+  vub_hnsw_heap_push(workspace->frontier, &frontier_count, initial,
+                     graph->metric, 1);
 
-  while (1) {
-    int best = -1;
-    int i;
-    for (i = 0; i < count; i++) {
-      if (!workspace->candidates[i].expanded &&
-          (best < 0 ||
-           vub_graph_score_better(graph->metric, workspace->candidates[i].score,
-                                  workspace->candidates[best].score))) {
-        best = i;
-      }
-    }
-    if (best < 0) {
+  while (frontier_count > 0) {
+    vub_graph_candidate_t candidate = vub_hnsw_heap_pop(
+        workspace->frontier, &frontier_count, graph->metric, 1);
+    if (result_count >= ef &&
+        vub_graph_score_better(graph->metric, workspace->candidates[0].score,
+                               candidate.score)) {
       break;
     }
-    workspace->candidates[best].expanded = 1;
-    int current = workspace->candidates[best].node;
+    int current = candidate.node;
     if (graph->nodes[current].level < layer) {
       continue;
     }
@@ -2617,27 +2858,24 @@ static int vub_hnsw_search_layer(vub_hnsw_graph_t *graph,
       }
       float score =
           vub_hnsw_node_score(graph, query_vector, query_norm, neighbor);
-      if (count < ef) {
-        workspace->candidates[count++] =
-            (vub_graph_candidate_t){.node = neighbor, .score = score};
-        continue;
-      }
-      int worst = 0;
-      for (i = 1; i < count; i++) {
-        if (vub_graph_score_better(graph->metric,
-                                   workspace->candidates[worst].score,
-                                   workspace->candidates[i].score)) {
-          worst = i;
+      if (result_count < ef ||
+          vub_graph_score_better(graph->metric, score,
+                                 workspace->candidates[0].score)) {
+        vub_graph_candidate_t next = {.node = neighbor, .score = score};
+        if (frontier_count < workspace->frontier_capacity) {
+          vub_hnsw_heap_push(workspace->frontier, &frontier_count, next,
+                             graph->metric, 1);
         }
-      }
-      if (vub_graph_score_better(graph->metric, score,
-                                 workspace->candidates[worst].score)) {
-        workspace->candidates[worst] =
-            (vub_graph_candidate_t){.node = neighbor, .score = score};
+        vub_hnsw_heap_push(workspace->candidates, &result_count, next,
+                           graph->metric, 0);
+        if (result_count > ef) {
+          (void)vub_hnsw_heap_pop(workspace->candidates, &result_count,
+                                  graph->metric, 0);
+        }
       }
     }
   }
-  return count;
+  return result_count;
 }
 
 static int vub_hnsw_best_candidate(vub_hnsw_graph_t *graph,
@@ -2653,42 +2891,56 @@ static int vub_hnsw_best_candidate(vub_hnsw_graph_t *graph,
   return workspace->candidates[best].node;
 }
 
-static void vub_hnsw_add_link(vub_hnsw_graph_t *graph, int from, int to,
-                              int layer) {
+static int vub_hnsw_add_link(vub_hnsw_graph_t *graph, int from, int to,
+                             int layer, int force) {
   uint16_t *count = vub_hnsw_count(graph, from, layer);
   int *links = vub_hnsw_links(graph, from, layer);
+  float *scores = vub_hnsw_link_scores(graph, from, layer);
+  int link_limit = layer == 0 ? graph->m0 : graph->m;
   int i;
   for (i = 0; i < *count; i++) {
     if (links[i] == to) {
-      return;
+      return 1;
     }
-  }
-  if (*count < graph->m) {
-    links[*count] = to;
-    (*count)++;
-    return;
   }
   const float *from_vector = vub_hnsw_node_vector(graph, from);
   float from_norm = vub_hnsw_node_norm(graph, from);
+  float new_score = vub_hnsw_vectors_score(graph, from_vector, from_norm,
+                                           vub_hnsw_node_vector(graph, to),
+                                           vub_hnsw_node_norm(graph, to));
+  if (*count < link_limit) {
+    links[*count] = to;
+    if (scores) {
+      scores[*count] = new_score;
+    }
+    (*count)++;
+    return 1;
+  }
   int worst = 0;
-  float worst_score = vub_hnsw_vectors_score(
-      graph, from_vector, from_norm, vub_hnsw_node_vector(graph, links[0]),
-      vub_hnsw_node_norm(graph, links[0]));
+  float worst_score =
+      scores ? scores[0]
+             : vub_hnsw_vectors_score(graph, from_vector, from_norm,
+                                      vub_hnsw_node_vector(graph, links[0]),
+                                      vub_hnsw_node_norm(graph, links[0]));
   for (i = 1; i < *count; i++) {
-    float score = vub_hnsw_vectors_score(graph, from_vector, from_norm,
-                                         vub_hnsw_node_vector(graph, links[i]),
-                                         vub_hnsw_node_norm(graph, links[i]));
+    float score =
+        scores ? scores[i]
+               : vub_hnsw_vectors_score(graph, from_vector, from_norm,
+                                        vub_hnsw_node_vector(graph, links[i]),
+                                        vub_hnsw_node_norm(graph, links[i]));
     if (vub_graph_score_better(graph->metric, worst_score, score)) {
       worst = i;
       worst_score = score;
     }
   }
-  float new_score = vub_hnsw_vectors_score(graph, from_vector, from_norm,
-                                           vub_hnsw_node_vector(graph, to),
-                                           vub_hnsw_node_norm(graph, to));
-  if (vub_graph_score_better(graph->metric, new_score, worst_score)) {
+  if (force || vub_graph_score_better(graph->metric, new_score, worst_score)) {
     links[worst] = to;
+    if (scores) {
+      scores[worst] = new_score;
+    }
+    return 1;
   }
+  return 0;
 }
 
 static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, int entry_idx,
@@ -2729,20 +2981,63 @@ static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, int entry_idx,
     if (found <= 0) {
       continue;
     }
-    int selected[64];
+    int selected[128];
+    unsigned char considered[4096] = {0};
     int selected_count = 0;
-    while (selected_count < graph->m && selected_count < found) {
+    int considered_count = 0;
+    int incoming_count = 0;
+    int link_limit = layer == 0 ? graph->m0 : graph->m;
+    while (selected_count < link_limit && considered_count < found) {
+      int best = -1;
+      int i;
+      for (i = 0; i < found; i++) {
+        if (!considered[i] &&
+            (best < 0 || vub_graph_score_better(
+                             graph->metric, workspace->candidates[i].score,
+                             workspace->candidates[best].score))) {
+          best = i;
+        }
+      }
+      if (best < 0) {
+        break;
+      }
+      considered[best] = 1;
+      considered_count++;
+      int neighbor = workspace->candidates[best].node;
+      int diverse = 1;
+      int j;
+      for (j = 0; j < selected_count; j++) {
+        int selected_node = workspace->candidates[selected[j]].node;
+        float pair_score =
+            vub_hnsw_vectors_score(graph, vub_hnsw_node_vector(graph, neighbor),
+                                   vub_hnsw_node_norm(graph, neighbor),
+                                   vub_hnsw_node_vector(graph, selected_node),
+                                   vub_hnsw_node_norm(graph, selected_node));
+        if (vub_graph_score_better(graph->metric, pair_score,
+                                   workspace->candidates[best].score)) {
+          diverse = 0;
+          break;
+        }
+      }
+      if (!diverse) {
+        continue;
+      }
+      selected[selected_count++] = best;
+      (void)vub_hnsw_add_link(graph, node, neighbor, layer, 0);
+      incoming_count += vub_hnsw_add_link(graph, neighbor, node, layer, 0);
+    }
+    while (selected_count < link_limit && selected_count < found) {
       int best = -1;
       int i, j;
       for (i = 0; i < found; i++) {
-        int already_selected = 0;
+        int selected_already = 0;
         for (j = 0; j < selected_count; j++) {
           if (selected[j] == i) {
-            already_selected = 1;
+            selected_already = 1;
             break;
           }
         }
-        if (!already_selected &&
+        if (!selected_already &&
             (best < 0 || vub_graph_score_better(
                              graph->metric, workspace->candidates[i].score,
                              workspace->candidates[best].score))) {
@@ -2754,8 +3049,12 @@ static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, int entry_idx,
       }
       selected[selected_count++] = best;
       int neighbor = workspace->candidates[best].node;
-      vub_hnsw_add_link(graph, node, neighbor, layer);
-      vub_hnsw_add_link(graph, neighbor, node, layer);
+      (void)vub_hnsw_add_link(graph, node, neighbor, layer, 0);
+      incoming_count += vub_hnsw_add_link(graph, neighbor, node, layer, 0);
+    }
+    if (incoming_count == 0 && selected_count > 0) {
+      int neighbor = workspace->candidates[selected[0]].node;
+      (void)vub_hnsw_add_link(graph, neighbor, node, layer, 1);
     }
     current = vub_hnsw_best_candidate(graph, workspace, found);
   }
@@ -2775,14 +3074,98 @@ static char hash_tag_string(const char *str) {
   return (char)(hash & 0xFF);
 }
 
-static void vub_read_view_free(void *ptr) {
-  vub_read_view_t *view = (vub_read_view_t *)ptr;
-  if (!view) {
+static void vub_entry_block_retain(vub_entry_block_t *block) {
+  if (block) {
+    block->references++;
+  }
+}
+
+static void vub_entry_block_release(vub_entry_block_t *block) {
+  if (block && --block->references == 0) {
+    free(block);
+  }
+}
+
+static void vub_hnsw_index_retain(vub_hnsw_index_t *index) {
+  if (index) {
+    index->references++;
+  }
+}
+
+static void vub_hnsw_index_release(vub_hnsw_index_t *index) {
+  if (!index || --index->references != 0) {
+    return;
+  }
+  free(index->nodes);
+  free(index->neighbor_counts);
+  free(index->neighbors);
+  free(index->build_neighbor_scores);
+  free(index->tag_postings);
+  free(index);
+}
+
+static int vub_tag_posting_compare(const void *left, const void *right) {
+  const vub_tag_posting_t *a = (const vub_tag_posting_t *)left;
+  const vub_tag_posting_t *b = (const vub_tag_posting_t *)right;
+  int order = strcmp(a->tag, b->tag);
+  if (order != 0) {
+    return order;
+  }
+  if (a->entry_idx != b->entry_idx) {
+    return (a->entry_idx > b->entry_idx) - (a->entry_idx < b->entry_idx);
+  }
+  return (a->segment_idx > b->segment_idx) - (a->segment_idx < b->segment_idx);
+}
+
+static void vub_tag_posting_range(const vub_hnsw_index_t *index,
+                                  const char *tag, int *first, int *count) {
+  int low = 0;
+  int high = index ? index->tag_posting_count : 0;
+  while (low < high) {
+    int middle = low + (high - low) / 2;
+    if (strcmp(index->tag_postings[middle].tag, tag) < 0) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  *first = low;
+  high = index ? index->tag_posting_count : 0;
+  while (low < high) {
+    int middle = low + (high - low) / 2;
+    if (strcmp(index->tag_postings[middle].tag, tag) <= 0) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  *count = low - *first;
+}
+
+static vub_entry_t *vub_view_entry_at(const vub_read_view_t *view, int index) {
+  if (!view || index < 0 || index >= view->current_count) {
+    return NULL;
+  }
+  int block = index / VUB_ENTRY_BLOCK_SIZE;
+  int offset = index % VUB_ENTRY_BLOCK_SIZE;
+  return block < view->entry_block_count && view->entry_blocks[block]
+             ? view->entry_blocks[block]->entries[offset]
+             : NULL;
+}
+
+static void vub_inv_snapshot_retain(vub_inv_snapshot_t *snapshot) {
+  if (snapshot) {
+    snapshot->references++;
+  }
+}
+
+static void vub_inv_snapshot_release(vub_inv_snapshot_t *snapshot) {
+  if (!snapshot || --snapshot->references != 0) {
     return;
   }
   vub_inverted_node_t *node;
-  while ((node = RB_MIN(vub_inv_tree, &view->inv_tree_head)) != NULL) {
-    RB_REMOVE(vub_inv_tree, &view->inv_tree_head, node);
+  while ((node = RB_MIN(vub_inv_tree, &snapshot->tree)) != NULL) {
+    RB_REMOVE(vub_inv_tree, &snapshot->tree, node);
     vub_posting_t *posting = node->postings;
     while (posting) {
       vub_posting_t *next = posting->next;
@@ -2791,10 +3174,21 @@ static void vub_read_view_free(void *ptr) {
     }
     free(node);
   }
-  free(view->entries);
-  free(view->graph_nodes);
-  free(view->graph_neighbor_counts);
-  free(view->graph_neighbors);
+  free(snapshot);
+}
+
+static void vub_read_view_free(void *ptr) {
+  vub_read_view_t *view = (vub_read_view_t *)ptr;
+  if (!view) {
+    return;
+  }
+  vub_inv_snapshot_release(view->inv_snapshot);
+  int block;
+  for (block = 0; block < view->entry_block_count; block++) {
+    vub_entry_block_release(view->entry_blocks[block]);
+  }
+  free(view->entry_blocks);
+  vub_hnsw_index_release(view->hnsw_index);
   if (view->indices) {
     free_indices_callback(view->indices);
   }
@@ -2826,163 +3220,294 @@ static int vub_read_view_add_posting(vub_read_view_t *view, const char *doc_id,
   return 0;
 }
 
-static vub_read_view_t *vub_read_view_build(vub_ctx_t *ctx,
-                                            vub_entry_t **entries,
-                                            int entry_count,
-                                            vub_metric_t metric) {
-  vub_read_view_t *view = calloc(1, sizeof(*view));
-  if (!view) {
-    return NULL;
+static int vub_read_view_build_entries(vub_read_view_t *view,
+                                       vub_read_view_t *active,
+                                       vub_entry_t **entries, int entry_count,
+                                       int append_only) {
+  int block_count =
+      (entry_count + VUB_ENTRY_BLOCK_SIZE - 1) / VUB_ENTRY_BLOCK_SIZE;
+  view->entry_block_count = block_count;
+  if (block_count == 0) {
+    return 0;
   }
-  RB_INIT(&view->inv_tree_head);
-  view->current_count = entry_count;
-  view->metric = metric;
-  if (entry_count > 0) {
-    view->entries = malloc((size_t)entry_count * sizeof(*view->entries));
-    if (!view->entries) {
-      vub_read_view_free(view);
-      return NULL;
-    }
-    memcpy(view->entries, entries,
-           (size_t)entry_count * sizeof(*view->entries));
+  view->entry_blocks = calloc((size_t)block_count, sizeof(*view->entry_blocks));
+  if (!view->entry_blocks) {
+    return -1;
   }
 
-  int first_graph_entry = 0;
-  vub_read_view_t *active = ctx->read_view;
-  int can_extend_graph =
-      active && active->metric == metric && active->hnsw_m == ctx->hnsw_m &&
-      active->hnsw_ef_construction == ctx->hnsw_ef_construction &&
-      entry_count == active->current_count + 1;
-  int prefix_idx;
-  for (prefix_idx = 0; can_extend_graph && prefix_idx < active->current_count;
-       prefix_idx++) {
-    if (entries[prefix_idx] != active->entries[prefix_idx]) {
-      can_extend_graph = 0;
+  int changed_block = append_only && entry_count > 0
+                          ? (entry_count - 1) / VUB_ENTRY_BLOCK_SIZE
+                          : -1;
+  int block;
+  for (block = 0; block < block_count; block++) {
+    if (append_only && active && block != changed_block &&
+        block < active->entry_block_count) {
+      view->entry_blocks[block] = active->entry_blocks[block];
+      vub_entry_block_retain(view->entry_blocks[block]);
+      continue;
     }
+    vub_entry_block_t *copy = calloc(1, sizeof(*copy));
+    if (!copy) {
+      return -1;
+    }
+    copy->references = 1;
+    int first = block * VUB_ENTRY_BLOCK_SIZE;
+    int count = entry_count - first;
+    if (count > VUB_ENTRY_BLOCK_SIZE) {
+      count = VUB_ENTRY_BLOCK_SIZE;
+    }
+    memcpy(copy->entries, entries + first,
+           (size_t)count * sizeof(*copy->entries));
+    view->entry_blocks[block] = copy;
   }
+  return 0;
+}
 
+static void vub_read_view_bind_hnsw(vub_read_view_t *view,
+                                    vub_hnsw_index_t *index) {
+  view->hnsw_index = index;
+  if (!index) {
+    view->graph_nodes = NULL;
+    view->graph_nodes_count = 0;
+    view->graph_nodes_capacity = 0;
+    view->graph_neighbor_counts = NULL;
+    view->graph_neighbors = NULL;
+    view->graph_layer_slots = 0;
+    view->hnsw_entry_point = -1;
+    view->hnsw_max_level = -1;
+    return;
+  }
+  view->graph_nodes = index->nodes;
+  view->graph_nodes_count = index->node_count;
+  view->graph_nodes_capacity = index->node_capacity;
+  view->graph_neighbor_counts = index->neighbor_counts;
+  view->graph_neighbors = index->neighbors;
+  view->graph_layer_slots = index->layer_slots;
+  view->hnsw_entry_point = index->entry_point;
+  view->hnsw_max_level = index->max_level;
+}
+
+static vub_hnsw_index_t *vub_hnsw_index_build(vub_ctx_t *ctx,
+                                              vub_read_view_t *view,
+                                              vub_metric_t metric) {
+  int hnsw_m0 = ctx->hnsw_m * 2;
   size_t total_nodes = 0;
   size_t total_layer_slots = 0;
-  int count_entry, count_segment;
-  for (count_entry = 0; count_entry < entry_count; count_entry++) {
-    if (view->entries[count_entry]->segment_count < 0 ||
-        total_nodes > (size_t)INT_MAX -
-                          (size_t)view->entries[count_entry]->segment_count) {
-      vub_read_view_free(view);
+  int e, s;
+  for (e = 0; e < view->current_count; e++) {
+    vub_entry_t *entry = vub_view_entry_at(view, e);
+    if (!entry || entry->segment_count < 0 ||
+        total_nodes > (size_t)INT_MAX - (size_t)entry->segment_count) {
       return NULL;
     }
-    for (count_segment = 0;
-         count_segment < view->entries[count_entry]->segment_count;
-         count_segment++) {
+    for (s = 0; s < entry->segment_count; s++) {
       int level = vub_hnsw_level((int)total_nodes, ctx->hnsw_m);
       if (total_layer_slots > SIZE_MAX - (size_t)level - 1) {
-        vub_read_view_free(view);
         return NULL;
       }
       total_layer_slots += (size_t)level + 1;
       total_nodes++;
     }
   }
+
+  vub_hnsw_index_t *index = calloc(1, sizeof(*index));
+  if (!index) {
+    return NULL;
+  }
+  index->references = 1;
+  index->entry_point = -1;
+  index->max_level = -1;
+  index->indexed_entries = view->current_count;
+  index->node_capacity = (int)total_nodes;
   if (total_nodes > 0) {
-    if (total_nodes > SIZE_MAX / sizeof(*view->graph_nodes) ||
-        total_layer_slots > SIZE_MAX / sizeof(*view->graph_neighbor_counts) ||
+    if (total_nodes > SIZE_MAX / sizeof(*index->nodes) ||
+        total_nodes > SIZE_MAX / sizeof(*index->tag_postings) ||
+        total_layer_slots > SIZE_MAX / sizeof(*index->neighbor_counts) ||
         total_layer_slots >
-            SIZE_MAX / (size_t)ctx->hnsw_m / sizeof(*view->graph_neighbors)) {
-      vub_read_view_free(view);
+            SIZE_MAX / (size_t)hnsw_m0 / sizeof(*index->neighbors) ||
+        total_layer_slots > SIZE_MAX / (size_t)hnsw_m0 /
+                                sizeof(*index->build_neighbor_scores)) {
+      vub_hnsw_index_release(index);
       return NULL;
     }
-    view->graph_nodes = malloc(total_nodes * sizeof(*view->graph_nodes));
-    view->graph_neighbor_counts =
-        calloc(total_layer_slots, sizeof(*view->graph_neighbor_counts));
-    view->graph_neighbors = malloc(total_layer_slots * (size_t)ctx->hnsw_m *
-                                   sizeof(*view->graph_neighbors));
-    if (!view->graph_nodes || !view->graph_neighbor_counts ||
-        !view->graph_neighbors) {
-      vub_read_view_free(view);
+    index->nodes = malloc(total_nodes * sizeof(*index->nodes));
+    index->tag_postings = malloc(total_nodes * sizeof(*index->tag_postings));
+    index->neighbor_counts =
+        calloc(total_layer_slots, sizeof(*index->neighbor_counts));
+    index->neighbors =
+        malloc(total_layer_slots * (size_t)hnsw_m0 * sizeof(*index->neighbors));
+    index->build_neighbor_scores =
+        malloc(total_layer_slots * (size_t)hnsw_m0 *
+               sizeof(*index->build_neighbor_scores));
+    if (!index->nodes || !index->tag_postings || !index->neighbor_counts ||
+        !index->neighbors || !index->build_neighbor_scores) {
+      vub_hnsw_index_release(index);
       return NULL;
     }
     size_t link;
-    for (link = 0; link < total_layer_slots * (size_t)ctx->hnsw_m; link++) {
-      view->graph_neighbors[link] = -1;
+    for (link = 0; link < total_layer_slots * (size_t)hnsw_m0; link++) {
+      index->neighbors[link] = -1;
     }
   }
-  view->graph_nodes_capacity = (int)total_nodes;
-  view->hnsw_m = ctx->hnsw_m;
-  view->hnsw_ef_construction = ctx->hnsw_ef_construction;
-  view->hnsw_ef_search = ctx->hnsw_ef_search;
-  view->hnsw_entry_point = -1;
-  view->hnsw_max_level = -1;
-  if (can_extend_graph && active->graph_nodes_count > 0) {
-    memcpy(view->graph_nodes, active->graph_nodes,
-           (size_t)active->graph_nodes_count * sizeof(*view->graph_nodes));
-    memcpy(view->graph_neighbor_counts, active->graph_neighbor_counts,
-           active->graph_layer_slots * sizeof(*view->graph_neighbor_counts));
-    memcpy(view->graph_neighbors, active->graph_neighbors,
-           active->graph_layer_slots * (size_t)ctx->hnsw_m *
-               sizeof(*view->graph_neighbors));
-    view->graph_nodes_count = active->graph_nodes_count;
-    view->graph_layer_slots = active->graph_layer_slots;
-    view->hnsw_entry_point = active->hnsw_entry_point;
-    view->hnsw_max_level = active->hnsw_max_level;
-    first_graph_entry = active->current_count;
-  }
 
-  vub_hnsw_workspace_t build_workspace;
+  vub_hnsw_workspace_t workspace;
   if (total_nodes > 1 &&
-      vub_hnsw_workspace_init(&build_workspace, ctx->hnsw_ef_construction,
-                              ctx->hnsw_m) != 0) {
-    vub_read_view_free(view);
+      vub_hnsw_workspace_init(&workspace, ctx->hnsw_ef_construction, hnsw_m0,
+                              ctx->hnsw_ef_construction) != 0) {
+    vub_hnsw_index_release(index);
     return NULL;
   }
-  vub_hnsw_graph_t build_graph = {.owner = ctx,
-                                  .metric = metric,
-                                  .entries = view->entries,
-                                  .nodes = view->graph_nodes,
-                                  .node_count = view->graph_nodes_count,
-                                  .neighbor_counts =
-                                      view->graph_neighbor_counts,
-                                  .neighbors = view->graph_neighbors,
-                                  .m = ctx->hnsw_m};
-
-  hk_t frequency_sketch;
-  memset(&frequency_sketch, 0, sizeof(frequency_sketch));
-  int e, s, event_idx;
-  for (e = 0; e < entry_count; e++) {
-    vub_entry_t *entry = view->entries[e];
-    for (s = e < first_graph_entry ? entry->segment_count : 0;
-         s < entry->segment_count; s++) {
-      if (vub_hnsw_add_node(&build_graph, e, s, ctx->hnsw_ef_construction,
-                            &view->hnsw_entry_point, &view->hnsw_max_level,
-                            &view->graph_layer_slots, &build_workspace) != 0) {
+  vub_hnsw_graph_t graph = {.owner = ctx,
+                            .metric = metric,
+                            .entry_blocks = view->entry_blocks,
+                            .entry_block_count = view->entry_block_count,
+                            .nodes = index->nodes,
+                            .node_count = 0,
+                            .neighbor_counts = index->neighbor_counts,
+                            .neighbors = index->neighbors,
+                            .neighbor_scores = index->build_neighbor_scores,
+                            .m = ctx->hnsw_m,
+                            .m0 = hnsw_m0};
+  size_t layer_slots = 0;
+  int tag_posting_count = 0;
+  for (e = 0; e < view->current_count; e++) {
+    vub_entry_t *entry = vub_view_entry_at(view, e);
+    for (s = 0; s < entry->segment_count; s++) {
+      if (vub_hnsw_add_node(&graph, e, s, ctx->hnsw_ef_construction,
+                            &index->entry_point, &index->max_level,
+                            &layer_slots, &workspace) != 0) {
         if (total_nodes > 1) {
-          vub_hnsw_workspace_destroy(&build_workspace);
+          vub_hnsw_workspace_destroy(&workspace);
         }
-        vub_read_view_free(view);
+        vub_hnsw_index_release(index);
         return NULL;
       }
-      view->graph_nodes_count = build_graph.node_count;
-    }
-    for (event_idx = 0; event_idx < entry->event_count; event_idx++) {
-      vub_seq_event_t *event = &entry->events[event_idx];
-      if (hk_update(&frequency_sketch, event->feature_hash) <=
-              (uint32_t)ctx->max_hash_frequency &&
-          vub_read_view_add_posting(view, entry->id, event->feature_hash,
-                                    event->timestamp) != 0) {
-        vub_read_view_free(view);
-        return NULL;
-      }
+      index->tag_postings[tag_posting_count++] = (vub_tag_posting_t){
+          .tag = entry->segments[s].tag, .entry_idx = e, .segment_idx = s};
     }
   }
   if (total_nodes > 1) {
-    vub_hnsw_workspace_destroy(&build_workspace);
+    vub_hnsw_workspace_destroy(&workspace);
+  }
+  index->node_count = graph.node_count;
+  index->layer_slots = layer_slots;
+  index->tag_posting_count = tag_posting_count;
+  if (tag_posting_count > 1) {
+    qsort(index->tag_postings, (size_t)tag_posting_count,
+          sizeof(*index->tag_postings), vub_tag_posting_compare);
+  }
+  free(index->build_neighbor_scores);
+  index->build_neighbor_scores = NULL;
+  return index;
+}
+
+static vub_read_view_t *
+vub_read_view_build(vub_ctx_t *ctx, vub_entry_t **entries, int entry_count,
+                    vub_metric_t metric, int append_only, int force_compact) {
+  vub_read_view_t *view = calloc(1, sizeof(*view));
+  if (!view) {
+    return NULL;
+  }
+  view->current_count = entry_count;
+  view->metric = metric;
+  vub_read_view_t *active = ctx->read_view;
+  int valid_append = append_only && active &&
+                     entry_count == active->current_count + 1 &&
+                     active->metric == metric;
+  if (vub_read_view_build_entries(view, active, entries, entry_count,
+                                  valid_append) != 0) {
+    vub_read_view_free(view);
+    return NULL;
+  }
+
+  view->hnsw_m = ctx->hnsw_m;
+  view->hnsw_ef_construction = ctx->hnsw_ef_construction;
+  view->hnsw_ef_search = ctx->hnsw_ef_search;
+  int added_nodes =
+      valid_append ? vub_view_entry_at(view, entry_count - 1)->segment_count
+                   : 0;
+  int compatible_index =
+      valid_append && active->hnsw_m == ctx->hnsw_m &&
+      active->hnsw_ef_construction == ctx->hnsw_ef_construction;
+  int delta_nodes =
+      compatible_index ? active->hnsw_delta_nodes + added_nodes : added_nodes;
+  int compaction_threshold = ctx->hnsw_delta_limit;
+  if (compatible_index &&
+      active->graph_nodes_count / 4 > compaction_threshold) {
+    compaction_threshold = active->graph_nodes_count / 4;
+  }
+  int compaction_cap = ctx->hnsw_delta_limit <= INT_MAX / 8
+                           ? ctx->hnsw_delta_limit * 8
+                           : INT_MAX;
+  if (compaction_threshold > compaction_cap) {
+    compaction_threshold = compaction_cap;
+  }
+  int should_compact =
+      force_compact || !valid_append || delta_nodes >= compaction_threshold;
+  if (!should_compact && compatible_index) {
+    vub_hnsw_index_retain(active->hnsw_index);
+    vub_read_view_bind_hnsw(view, active->hnsw_index);
+    view->hnsw_indexed_entries = active->hnsw_indexed_entries;
+    view->hnsw_delta_nodes = delta_nodes;
+  } else if (entry_count > 0 && should_compact) {
+    vub_hnsw_index_t *index = vub_hnsw_index_build(ctx, view, metric);
+    if (!index) {
+      vub_read_view_free(view);
+      return NULL;
+    }
+    vub_read_view_bind_hnsw(view, index);
+    view->hnsw_indexed_entries = entry_count;
+    view->hnsw_delta_nodes = 0;
+  } else {
+    vub_read_view_bind_hnsw(view, NULL);
+    view->hnsw_indexed_entries = 0;
+    view->hnsw_delta_nodes = delta_nodes;
+  }
+
+  vub_entry_t *added_entry =
+      valid_append ? vub_view_entry_at(view, entry_count - 1) : NULL;
+  if (valid_append && added_entry && added_entry->event_count == 0 &&
+      active->inv_snapshot) {
+    view->inv_snapshot = active->inv_snapshot;
+    vub_inv_snapshot_retain(view->inv_snapshot);
+    view->inv_tree_head = view->inv_snapshot->tree;
+  } else {
+    view->inv_snapshot = calloc(1, sizeof(*view->inv_snapshot));
+    if (!view->inv_snapshot) {
+      vub_read_view_free(view);
+      return NULL;
+    }
+    view->inv_snapshot->references = 1;
+    RB_INIT(&view->inv_tree_head);
+    hk_t frequency_sketch;
+    memset(&frequency_sketch, 0, sizeof(frequency_sketch));
+    int e, event_idx;
+    for (e = 0; e < entry_count; e++) {
+      vub_entry_t *entry = vub_view_entry_at(view, e);
+      for (event_idx = 0; event_idx < entry->event_count; event_idx++) {
+        vub_seq_event_t *event = &entry->events[event_idx];
+        if (hk_update(&frequency_sketch, event->feature_hash) <=
+            (uint32_t)ctx->max_hash_frequency) {
+          if (vub_read_view_add_posting(view, entry->id, event->feature_hash,
+                                        event->timestamp) != 0) {
+            view->inv_snapshot->tree = view->inv_tree_head;
+            vub_read_view_free(view);
+            return NULL;
+          }
+          view->inv_snapshot->tree = view->inv_tree_head;
+        }
+      }
+    }
+    view->inv_snapshot->tree = view->inv_tree_head;
   }
   return view;
 }
 
 static int vub_publish_read_view_data(vub_ctx_t *ctx, vub_entry_t **entries,
-                                      int entry_count, vub_metric_t metric) {
-  vub_read_view_t *view =
-      vub_read_view_build(ctx, entries, entry_count, metric);
+                                      int entry_count, vub_metric_t metric,
+                                      int append_only, int force_compact) {
+  vub_read_view_t *view = vub_read_view_build(ctx, entries, entry_count, metric,
+                                              append_only, force_compact);
   if (!view) {
     return -1;
   }
@@ -2994,9 +3519,10 @@ static int vub_publish_read_view_data(vub_ctx_t *ctx, vub_entry_t **entries,
   return 0;
 }
 
-static int vub_publish_read_view(vub_ctx_t *ctx) {
+static int vub_publish_read_view(vub_ctx_t *ctx, int append_only,
+                                 int force_compact) {
   return vub_publish_read_view_data(ctx, ctx->entries, ctx->current_count,
-                                    ctx->metric);
+                                    ctx->metric, append_only, force_compact);
 }
 
 static __thread vub_hnsw_workspace_t t_hnsw_workspace;
@@ -3016,7 +3542,7 @@ static void vub_hnsw_workspace_make_key(void) {
   vub_hnsw_workspace_key_ready = vub_hnsw_workspace_key_status == 0;
 }
 
-static int vub_hnsw_query_workspace_ensure(int ef, int m) {
+static int vub_hnsw_query_workspace_ensure(int ef, int m, int score_capacity) {
   if (pthread_once(&vub_hnsw_workspace_key_once, vub_hnsw_workspace_make_key) !=
           0 ||
       vub_hnsw_workspace_key_status != 0) {
@@ -3025,12 +3551,13 @@ static int vub_hnsw_query_workspace_ensure(int ef, int m) {
   size_t required_visited =
       vub_hnsw_next_power_of_two((size_t)ef * (size_t)(m + 1) * 2);
   if (t_hnsw_workspace.candidate_capacity >= ef &&
+      t_hnsw_workspace.score_capacity >= score_capacity &&
       t_hnsw_workspace.visited_capacity >= required_visited &&
       t_hnsw_workspace_m == m) {
     return 0;
   }
   vub_hnsw_workspace_t replacement;
-  if (vub_hnsw_workspace_init(&replacement, ef, m) != 0) {
+  if (vub_hnsw_workspace_init(&replacement, ef, m, score_capacity) != 0) {
     return -1;
   }
   vub_hnsw_workspace_destroy(&t_hnsw_workspace);
@@ -3072,50 +3599,73 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
   vub_ctx_t read_ctx;
   ctx = vub_bind_read_view(ctx, &read_ctx);
 
-  if (ctx->graph_nodes_count == 0 || !ctx->graph_nodes ||
-      ctx->hnsw_entry_point < 0) {
-    urcu_read_unlock(&ctx->rcu);
-    return 0;
-  }
-
   if (ef_search < top_k) {
     ef_search = top_k;
   }
-  if (ef_search > ctx->graph_nodes_count) {
-    ef_search = ctx->graph_nodes_count;
+  int filtered_first = 0;
+  int filtered_count = 0;
+  int exact_filtered_base = 0;
+  if (filter_tag) {
+    vub_tag_posting_range(ctx->hnsw_index, filter_tag, &filtered_first,
+                          &filtered_count);
+    int exact_filter_limit = ef_search <= INT_MAX / 8 ? ef_search * 8 : INT_MAX;
+    if (exact_filter_limit < top_k) {
+      exact_filter_limit = top_k;
+    }
+    exact_filtered_base = filtered_count <= exact_filter_limit;
   }
-  if (vub_hnsw_query_workspace_ensure(ef_search, ctx->hnsw_m) != 0) {
+  int graph_ef = exact_filtered_base ? 0 : ef_search;
+  if (filter_tag && graph_ef > 0 && graph_ef <= 4096 / 4) {
+    graph_ef *= 4;
+  }
+  if (graph_ef > ctx->graph_nodes_count) {
+    graph_ef = ctx->graph_nodes_count;
+  }
+  int workspace_ef = graph_ef > 0 ? graph_ef : 1;
+  int base_score_capacity = exact_filtered_base ? filtered_count : graph_ef;
+  int score_capacity =
+      base_score_capacity > workspace_ef ? base_score_capacity : workspace_ef;
+  if (ctx->hnsw_delta_nodes > INT_MAX - score_capacity ||
+      vub_hnsw_query_workspace_ensure(workspace_ef, ctx->hnsw_m * 2,
+                                      score_capacity + ctx->hnsw_delta_nodes) !=
+          0) {
     urcu_read_unlock(&ctx->rcu);
     return -2;
   }
   vub_hnsw_graph_t graph = {.owner = ctx,
                             .metric = ctx->metric,
-                            .entries = ctx->entries,
+                            .entry_blocks = ctx->entry_blocks,
+                            .entry_block_count = ctx->entry_block_count,
                             .nodes = ctx->graph_nodes,
                             .node_count = ctx->graph_nodes_count,
                             .neighbor_counts = ctx->graph_neighbor_counts,
                             .neighbors = ctx->graph_neighbors,
-                            .m = ctx->hnsw_m};
+                            .m = ctx->hnsw_m,
+                            .m0 = ctx->hnsw_m * 2};
   float query_norm = ctx->metric == VUB_METRIC_COSINE
                          ? compute_vector_norm(query_vector, ctx->dimension)
                          : 0.0f;
-  int current = ctx->hnsw_entry_point;
-  int layer;
-  for (layer = ctx->hnsw_max_level; layer > 0; layer--) {
-    int found = vub_hnsw_search_layer(&graph, query_vector, query_norm, current,
-                                      layer, 1, &t_hnsw_workspace);
-    if (found > 0) {
-      current = vub_hnsw_best_candidate(&graph, &t_hnsw_workspace, found);
+  int candidate_count = 0;
+  if (!exact_filtered_base && ctx->graph_nodes_count > 0 && ctx->graph_nodes &&
+      ctx->hnsw_entry_point >= 0) {
+    int current = ctx->hnsw_entry_point;
+    int layer;
+    for (layer = ctx->hnsw_max_level; layer > 0; layer--) {
+      int found = vub_hnsw_search_layer(&graph, query_vector, query_norm,
+                                        current, layer, 1, &t_hnsw_workspace);
+      if (found > 0) {
+        current = vub_hnsw_best_candidate(&graph, &t_hnsw_workspace, found);
+      }
     }
+    candidate_count =
+        vub_hnsw_search_layer(&graph, query_vector, query_norm, current, 0,
+                              graph_ef, &t_hnsw_workspace);
   }
-  int candidate_count =
-      vub_hnsw_search_layer(&graph, query_vector, query_norm, current, 0,
-                            ef_search, &t_hnsw_workspace);
   temp_score_t *scores = t_hnsw_workspace.scores;
   int idx = 0;
   for (i = 0; i < candidate_count; i++) {
     int node = t_hnsw_workspace.candidates[i].node;
-    vub_segment_t *seg = &ctx->entries[ctx->graph_nodes[node].entry_idx]
+    vub_segment_t *seg = &vub_entry_at(ctx, ctx->graph_nodes[node].entry_idx)
                               ->segments[ctx->graph_nodes[node].segment_idx];
     if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
       continue;
@@ -3125,6 +3675,40 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
     scores[idx].segment_idx = ctx->graph_nodes[node].segment_idx;
     scores[idx].score = sim * seg->boost;
     idx++;
+  }
+
+  if (exact_filtered_base) {
+    for (i = 0; i < filtered_count; i++) {
+      vub_tag_posting_t *posting =
+          &ctx->hnsw_index->tag_postings[filtered_first + i];
+      vub_segment_t *seg = &vub_entry_at(ctx, posting->entry_idx)
+                                ->segments[posting->segment_idx];
+      scores[idx].entry_idx = posting->entry_idx;
+      scores[idx].segment_idx = posting->segment_idx;
+      scores[idx].score =
+          vub_hnsw_vectors_score(&graph, query_vector, query_norm, seg->vector,
+                                 seg->vector_norm) *
+          seg->boost;
+      idx++;
+    }
+  }
+
+  int e, s;
+  for (e = ctx->hnsw_indexed_entries; e < ctx->current_count; e++) {
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    for (s = 0; s < entry->segment_count; s++) {
+      vub_segment_t *seg = &entry->segments[s];
+      if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
+        continue;
+      }
+      scores[idx].entry_idx = e;
+      scores[idx].segment_idx = s;
+      scores[idx].score =
+          vub_hnsw_vectors_score(&graph, query_vector, query_norm, seg->vector,
+                                 seg->vector_norm) *
+          seg->boost;
+      idx++;
+    }
   }
 
   int matching_segments = idx;
@@ -3137,9 +3721,9 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < count; i++) {
     int entry_idx = scores[i].entry_idx;
     int seg_idx = scores[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                 entry->metadata_size) != 0) {
       count = i;
@@ -3194,7 +3778,7 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
   int total_segments = 0;
   int e;
   for (e = 0; e < ctx->current_count; e++) {
-    total_segments += ctx->entries[e]->segment_count;
+    total_segments += vub_entry_at(ctx, e)->segment_count;
   }
 
   if (total_segments == 0) {
@@ -3217,7 +3801,7 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
 
   int idx = 0;
   for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = ctx->entries[e];
+    vub_entry_t *entry = vub_entry_at(ctx, e);
 
     int s;
     for (s = 0; s < entry->segment_count; s++) {
@@ -3279,9 +3863,9 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < count; i++) {
     int entry_idx = scores[i].entry_idx;
     int seg_idx = scores[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                 entry->metadata_size) != 0) {
       count = i;
@@ -3371,7 +3955,7 @@ int vub_query_hybrid_rrf(vub_ctx_t *ctx, const float *query_vector,
   int total_segments = 0;
   int e;
   for (e = 0; e < ctx->current_count; e++) {
-    total_segments += ctx->entries[e]->segment_count;
+    total_segments += vub_entry_at(ctx, e)->segment_count;
   }
 
   if (total_segments == 0) {
@@ -3389,7 +3973,7 @@ int vub_query_hybrid_rrf(vub_ctx_t *ctx, const float *query_vector,
   /* Compute dense and sparse scores for all segments */
   int idx = 0;
   for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = ctx->entries[e];
+    vub_entry_t *entry = vub_entry_at(ctx, e);
 
     int s;
     for (s = 0; s < entry->segment_count; s++) {
@@ -3467,9 +4051,9 @@ int vub_query_hybrid_rrf(vub_ctx_t *ctx, const float *query_vector,
   for (i = 0; i < count; i++) {
     int entry_idx = candidates[i].entry_idx;
     int seg_idx = candidates[i].segment_idx;
-    vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
+    vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
 
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
                                 entry->metadata_size) != 0) {
       count = i;
@@ -3502,7 +4086,7 @@ typedef struct {
 
 static int range_query_add_segment(range_query_ctx_t *rq, int entry_idx,
                                    int segment_idx) {
-  vub_segment_t *seg = &rq->ctx->entries[entry_idx]->segments[segment_idx];
+  vub_segment_t *seg = &vub_entry_at(rq->ctx, entry_idx)->segments[segment_idx];
 
   /* Filter by tag if requested */
   if (rq->filter_tag && rq->filter_tag[0] != '\0') {
@@ -3572,7 +4156,7 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
 
   int e, s;
   for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = ctx->entries[e];
+    vub_entry_t *entry = vub_entry_at(ctx, e);
     for (s = 0; s < entry->segment_count; s++) {
       vub_segment_t *segment = &entry->segments[s];
       if (segment->start_time <= end_time && segment->end_time >= start_time &&
@@ -3596,7 +4180,7 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
   for (i = 0; i < count; i++) {
     int entry_idx = rq.scores[i].entry_idx;
     int seg_idx = rq.scores[i].segment_idx;
-    vub_entry_t *entry = ctx->entries[entry_idx];
+    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
     vub_segment_t *seg = &entry->segments[seg_idx];
 
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
@@ -3620,7 +4204,7 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
   return count;
 }
 
-/* Query sum and minimum boost across graph segments in a specific range. */
+/* Query sum and minimum boost across live segments in insertion order. */
 int vub_analyze_scoring_range(vub_ctx_t *ctx, int low_idx, int high_idx,
                               vub_scoring_stats_t *stats) {
   if (!ctx || !stats || low_idx > high_idx || low_idx < 0) {
@@ -3631,8 +4215,17 @@ int vub_analyze_scoring_range(vub_ctx_t *ctx, int low_idx, int high_idx,
   vub_ctx_t read_ctx;
   ctx = vub_bind_read_view(ctx, &read_ctx);
 
-  /* If no nodes in graph, return empty stats */
-  if (ctx->graph_nodes_count == 0) {
+  int total_segments = 0;
+  int e;
+  for (e = 0; e < ctx->current_count; e++) {
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    if (entry->segment_count > INT_MAX - total_segments) {
+      urcu_read_unlock(&ctx->rcu);
+      return -1;
+    }
+    total_segments += entry->segment_count;
+  }
+  if (total_segments == 0) {
     stats->sum = 0.0;
     stats->average = 0.0;
     stats->min = 0.0;
@@ -3640,31 +4233,25 @@ int vub_analyze_scoring_range(vub_ctx_t *ctx, int low_idx, int high_idx,
     return 0;
   }
 
-  /* Compute average based on number of active slots */
-  int actual_low =
-      (low_idx < ctx->graph_nodes_count) ? low_idx : ctx->graph_nodes_count - 1;
-  int actual_high = (high_idx < ctx->graph_nodes_count)
-                        ? high_idx
-                        : ctx->graph_nodes_count - 1;
-  if (actual_low < 0) {
-    actual_low = 0;
-  }
-  if (actual_high < 0) {
-    actual_high = 0;
-  }
+  int actual_low = low_idx < total_segments ? low_idx : total_segments - 1;
+  int actual_high = high_idx < total_segments ? high_idx : total_segments - 1;
   int actual_count = actual_high - actual_low + 1;
 
   double sum = 0.0;
   double min_val = 0.0;
-  int i;
-  for (i = actual_low; i <= actual_high; i++) {
-    vub_graph_node_t *node = &ctx->graph_nodes[i];
-    double boost = (double)ctx->entries[node->entry_idx]
-                       ->segments[node->segment_idx]
-                       .boost;
-    sum += boost;
-    if (i == actual_low || boost < min_val) {
-      min_val = boost;
+  int ordinal = 0;
+  for (e = 0; e < ctx->current_count && ordinal <= actual_high; e++) {
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    int s;
+    for (s = 0; s < entry->segment_count && ordinal <= actual_high;
+         s++, ordinal++) {
+      if (ordinal >= actual_low) {
+        double boost = (double)entry->segments[s].boost;
+        sum += boost;
+        if (ordinal == actual_low || boost < min_val) {
+          min_val = boost;
+        }
+      }
     }
   }
 
@@ -3692,8 +4279,9 @@ size_t vub_get_tags_common_prefix(vub_ctx_t *ctx, char *out_prefix,
   size_t lcp_len = 0;
   int e, s;
   for (e = 0; e < ctx->current_count; e++) {
-    for (s = 0; s < ctx->entries[e]->segment_count; s++) {
-      const char *tag = ctx->entries[e]->segments[s].tag;
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    for (s = 0; s < entry->segment_count; s++) {
+      const char *tag = entry->segments[s].tag;
       if (tag[0] == '\0') {
         continue;
       }
@@ -3734,27 +4322,37 @@ double vub_query_max_subarray(vub_ctx_t *ctx, int low_idx, int high_idx) {
   vub_ctx_t read_ctx;
   ctx = vub_bind_read_view(ctx, &read_ctx);
 
-  /* If no nodes in graph, return -INFINITY */
-  if (ctx->graph_nodes_count == 0) {
+  int total_segments = 0;
+  int e;
+  for (e = 0; e < ctx->current_count; e++) {
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    if (entry->segment_count > INT_MAX - total_segments) {
+      urcu_read_unlock(&ctx->rcu);
+      return -INFINITY;
+    }
+    total_segments += entry->segment_count;
+  }
+  if (total_segments == 0) {
     urcu_read_unlock(&ctx->rcu);
     return -INFINITY;
   }
-
-  int actual_low =
-      low_idx < ctx->graph_nodes_count ? low_idx : ctx->graph_nodes_count - 1;
-  int actual_high =
-      high_idx < ctx->graph_nodes_count ? high_idx : ctx->graph_nodes_count - 1;
+  int actual_low = low_idx < total_segments ? low_idx : total_segments - 1;
+  int actual_high = high_idx < total_segments ? high_idx : total_segments - 1;
   double val = -INFINITY;
   double current = -INFINITY;
-  int i;
-  for (i = actual_low; i <= actual_high; i++) {
-    vub_graph_node_t *node = &ctx->graph_nodes[i];
-    double boost = (double)ctx->entries[node->entry_idx]
-                       ->segments[node->segment_idx]
-                       .boost;
-    current = current > 0.0 ? current + boost : boost;
-    if (current > val) {
-      val = current;
+  int ordinal = 0;
+  for (e = 0; e < ctx->current_count && ordinal <= actual_high; e++) {
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    int s;
+    for (s = 0; s < entry->segment_count && ordinal <= actual_high;
+         s++, ordinal++) {
+      if (ordinal >= actual_low) {
+        double boost = (double)entry->segments[s].boost;
+        current = current > 0.0 ? current + boost : boost;
+        if (current > val) {
+          val = current;
+        }
+      }
     }
   }
 
@@ -3773,12 +4371,14 @@ uint64_t vub_get_tags_sequence_hash(vub_ctx_t *ctx) {
   vub_ctx_t read_ctx;
   ctx = vub_bind_read_view(ctx, &read_ctx);
   uint64_t h = 0;
-  int i;
-  for (i = 0; i < ctx->graph_nodes_count; i++) {
-    vub_graph_node_t *node = &ctx->graph_nodes[i];
-    char tag_hash = hash_tag_string(
-        ctx->entries[node->entry_idx]->segments[node->segment_idx].tag);
-    h = (h * 313ULL + (uint64_t)tag_hash) % 1000000007ULL;
+  int e;
+  for (e = 0; e < ctx->current_count; e++) {
+    vub_entry_t *entry = vub_entry_at(ctx, e);
+    int s;
+    for (s = 0; s < entry->segment_count; s++) {
+      char tag_hash = hash_tag_string(entry->segments[s].tag);
+      h = (h * 313ULL + (uint64_t)tag_hash) % 1000000007ULL;
+    }
   }
   urcu_read_unlock(&ctx->rcu);
   return h;

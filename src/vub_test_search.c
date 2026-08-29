@@ -31,8 +31,70 @@ static int result_number(const char *id) {
   return id && sscanf(id, "doc_%d", &value) == 1 ? value : -1;
 }
 
+static int metric_hnsw_ok(vub_metric_t metric, const float *query,
+                          const char *expected) {
+  vub_config_t config = {.dimension = 2,
+                         .max_entries = 3,
+                         .metric = metric,
+                         .hnsw_m = 2,
+                         .hnsw_ef_construction = 8,
+                         .hnsw_ef_search = 8,
+                         .hnsw_delta_limit = 2};
+  vub_ctx_t *ctx = vub_init(&config);
+  if (!ctx) {
+    return 0;
+  }
+  float vectors[3][2] = {{1.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}};
+  const char *ids[3] = {"positive", "vertical", "negative"};
+  int okay = 1;
+  int i;
+  for (i = 0; i < 3; i++) {
+    vub_segment_t segment = {.vector = vectors[i], .boost = 1.0f};
+    okay &= vub_insert_segments(ctx, ids[i], &segment, 1, NULL, 0) == 0;
+  }
+  okay &= vub_compact_index(ctx) == 0;
+  vub_query_result_t result = {0};
+  int count = vub_query_hnsw(ctx, query, NULL, 1, &result);
+  okay &= count == 1 && result.id && strcmp(result.id, expected) == 0;
+  vub_query_results_free(&result, count);
+  vub_destroy(ctx);
+  return okay;
+}
+
+static int bulk_load_status(void) {
+  vub_config_t config = {.dimension = 2,
+                         .max_entries = 2,
+                         .metric = VUB_METRIC_COSINE,
+                         .hnsw_m = 2,
+                         .hnsw_ef_construction = 8,
+                         .hnsw_ef_search = 8,
+                         .hnsw_delta_limit = 2};
+  vub_ctx_t *ctx = vub_init(&config);
+  if (!ctx) {
+    return 0;
+  }
+  float vector[2] = {1.0f, 0.0f};
+  vub_segment_t segment = {.vector = vector, .boost = 1.0f};
+  int status = 0;
+  if (vub_begin_bulk_load(ctx) == 0 &&
+      vub_insert_segments(ctx, "bulk", &segment, 1, NULL, 0) == 0 &&
+      vub_count(ctx) == 0) {
+    status |= 1;
+  }
+  if (vub_end_bulk_load(ctx) == 0 && vub_count(ctx) == 1) {
+    vub_query_result_t result = {0};
+    int count = vub_query_hnsw(ctx, vector, NULL, 1, &result);
+    if (count == 1 && result.id && strcmp(result.id, "bulk") == 0) {
+      status |= 2;
+    }
+    vub_query_results_free(&result, count);
+  }
+  vub_destroy(ctx);
+  return status;
+}
+
 int main(void) {
-  printf("1..9\n");
+  printf("1..16\n");
 
   vub_config_t invalid = {.dimension = DIMENSION,
                           .max_entries = ENTRY_COUNT,
@@ -43,21 +105,29 @@ int main(void) {
          invalid_ctx ? "not ok" : "ok");
   vub_destroy(invalid_ctx);
 
+  invalid.hnsw_m = 16;
+  invalid.hnsw_delta_limit = 1048577;
+  invalid_ctx = vub_init(&invalid);
+  printf("%s 2 - rejects an oversized HNSW delta\n",
+         invalid_ctx ? "not ok" : "ok");
+  vub_destroy(invalid_ctx);
+
   vub_config_t config = {.dimension = DIMENSION,
-                         .max_entries = ENTRY_COUNT + 1,
+                         .max_entries = ENTRY_COUNT + 2,
                          .metric = VUB_METRIC_COSINE,
                          .hnsw_m = 16,
                          .hnsw_ef_construction = 100,
-                         .hnsw_ef_search = 64};
+                         .hnsw_ef_search = 64,
+                         .hnsw_delta_limit = 64};
   vub_ctx_t *ctx = vub_init(&config);
-  printf("%s 2 - initializes configurable HNSW parameters\n",
+  printf("%s 3 - initializes configurable HNSW parameters\n",
          ctx ? "ok" : "not ok");
   if (!ctx) {
     return 1;
   }
-  printf("%s 3 - retains configured HNSW parameters\n",
+  printf("%s 4 - retains configured HNSW parameters\n",
          ctx->hnsw_m == 16 && ctx->hnsw_ef_construction == 100 &&
-                 ctx->hnsw_ef_search == 64
+                 ctx->hnsw_ef_search == 64 && ctx->hnsw_delta_limit == 64
              ? "ok"
              : "not ok");
 
@@ -79,7 +149,7 @@ int main(void) {
       break;
     }
   }
-  printf("%s 4 - builds the deterministic search fixture\n",
+  printf("%s 5 - builds the deterministic search fixture\n",
          vectors && inserted ? "ok" : "not ok");
 
   int exact_hits = 0;
@@ -109,15 +179,43 @@ int main(void) {
     hnsw_hits += count == 1 && result_number(result.id) == expected;
     vub_query_results_free(&result, count);
   }
-  printf("%s 5 - exact API returns exhaustive top-1 results\n",
+  printf("%s 6 - exact API returns exhaustive top-1 results\n",
          exact_hits == QUERY_COUNT ? "ok" : "not ok");
-  printf("%s 6 - legacy query API aliases the exact contract\n",
+  printf("%s 7 - legacy query API aliases the exact contract\n",
          alias_hits == QUERY_COUNT ? "ok" : "not ok");
-  printf("%s 7 - approximate API accepts an explicit candidate budget\n",
+  printf("%s 8 - approximate API accepts an explicit candidate budget\n",
          approx_successes == QUERY_COUNT ? "ok" : "not ok");
-  printf("%s 8 - HNSW meets the recall regression floor (%d/%d)\n",
+  printf("%s 9 - HNSW meets the recall regression floor (%d/%d)\n",
          hnsw_hits >= QUERY_COUNT * 9 / 10 ? "ok" : "not ok", hnsw_hits,
          QUERY_COUNT);
+
+  float delta_vector[DIMENSION];
+  make_unit_vector(delta_vector, &seed);
+  vub_segment_t delta_segment = {.vector = delta_vector,
+                                 .start_time = 0.0f,
+                                 .end_time = 1.0f,
+                                 .boost = 1.0f};
+  strcpy(delta_segment.tag, "delta");
+  int delta_inserted =
+      vub_insert_segments(ctx, "doc_256", &delta_segment, 1, NULL, 0);
+  vub_query_result_t delta_result = {0};
+  int delta_count = vub_query_hnsw(ctx, delta_vector, NULL, 1, &delta_result);
+  printf("%s 10 - HNSW merges the exact active delta\n",
+         delta_inserted == 0 && delta_count == 1 &&
+                 result_number(delta_result.id) == 256
+             ? "ok"
+             : "not ok");
+  vub_query_results_free(&delta_result, delta_count);
+
+  int compacted = vub_compact_index(ctx);
+  memset(&delta_result, 0, sizeof(delta_result));
+  delta_count = vub_query_hnsw(ctx, delta_vector, "delta", 1, &delta_result);
+  printf("%s 11 - compaction publishes adaptive filtered base postings\n",
+         compacted == 0 && delta_count == 1 &&
+                 result_number(delta_result.id) == 256
+             ? "ok"
+             : "not ok");
+  vub_query_results_free(&delta_result, delta_count);
 
   float replacement[DIMENSION];
   memcpy(replacement, vectors, sizeof(replacement));
@@ -129,12 +227,28 @@ int main(void) {
       vub_insert_segments(ctx, "doc_0", &replacement_segment, 1, NULL, 0);
   vub_query_result_t after_publish = {0};
   int after_count = vub_query_hnsw(ctx, replacement, NULL, 1, &after_publish);
-  printf("%s 9 - HNSW remains valid after immutable-view replacement\n",
+  printf("%s 12 - HNSW remains valid after immutable-view replacement\n",
          replaced == 1 && after_count == 1 &&
                  result_number(after_publish.id) == 0
              ? "ok"
              : "not ok");
   vub_query_results_free(&after_publish, after_count);
+
+  const float positive_query[2] = {1.0f, 0.0f};
+  const float negative_query[2] = {-1.0f, 0.0f};
+  printf("%s 13 - dot-product HNSW heap ordering is correct\n",
+         metric_hnsw_ok(VUB_METRIC_DOT_PRODUCT, positive_query, "positive")
+             ? "ok"
+             : "not ok");
+  printf("%s 14 - Euclidean HNSW heap ordering is correct\n",
+         metric_hnsw_ok(VUB_METRIC_EUCLIDEAN, negative_query, "negative")
+             ? "ok"
+             : "not ok");
+  int bulk_status = bulk_load_status();
+  printf("%s 15 - bulk inserts remain private before publication\n",
+         (bulk_status & 1) != 0 ? "ok" : "not ok");
+  printf("%s 16 - ending a bulk load publishes one searchable base\n",
+         (bulk_status & 2) != 0 ? "ok" : "not ok");
 
   free(vectors);
   vub_destroy(ctx);

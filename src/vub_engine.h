@@ -34,6 +34,7 @@ typedef struct {
   int hnsw_m;               /* Connections per HNSW layer; 0 selects 16. */
   int hnsw_ef_construction; /* Build beam width; 0 selects 100. */
   int hnsw_ef_search;       /* Query beam width; 0 selects 64. */
+  int hnsw_delta_limit;     /* Exact delta before compaction; 0 selects 4096. */
 } vub_config_t;
 
 /* Database segment within a document */
@@ -145,6 +146,8 @@ typedef struct {
 } vub_indices_t;
 
 struct vub_read_view;
+struct vub_entry_block;
+struct vub_hnsw_index;
 
 /* Database Context */
 typedef struct {
@@ -160,7 +163,11 @@ typedef struct {
 
   urcu_t rcu;
   pthread_mutex_t writer_mutex;
+  int bulk_loading; /* Writer batches remain private until end_bulk_load. */
   struct vub_read_view *read_view; /* Atomically published immutable state. */
+  struct vub_entry_block **entry_blocks; /* Bound immutable entry directory. */
+  int entry_block_count;
+  struct vub_hnsw_index *hnsw_index; /* Bound immutable base generation. */
 
   float **projection_vectors;
 
@@ -181,6 +188,9 @@ typedef struct {
   int hnsw_m;
   int hnsw_ef_construction;
   int hnsw_ef_search;
+  int hnsw_delta_limit;
+  int hnsw_indexed_entries;
+  int hnsw_delta_nodes;
 
   vub_indices_t *indices; /* Container for augmented index trees */
 
@@ -222,6 +232,9 @@ int vub_insert_segments(vub_ctx_t *ctx, const char *id,
 int vub_append_segment(vub_ctx_t *ctx, const char *id,
                        const vub_segment_t *segment);
 int vub_delete(vub_ctx_t *ctx, const char *id);
+int vub_begin_bulk_load(vub_ctx_t *ctx);
+int vub_end_bulk_load(vub_ctx_t *ctx);
+int vub_compact_index(vub_ctx_t *ctx);
 vub_entry_t *vub_find(vub_ctx_t *ctx, const char *id);
 int vub_query(vub_ctx_t *ctx, const float *query_vector, const char *filter_tag,
               int top_k, vub_query_result_t *results);

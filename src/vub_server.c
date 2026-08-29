@@ -59,6 +59,7 @@ typedef struct {
   int hnsw_m;
   int hnsw_ef_construction;
   int hnsw_ef_search;
+  int hnsw_delta_limit;
   int invalid;
 } server_config_t;
 
@@ -321,6 +322,24 @@ static void handle_text_command(client_ctx_t *client, char *cmd_line) {
         fprintf(client->stream, "error: save failed (%d)\n", ret);
       }
     }
+    fflush(client->stream);
+  } else if (strcmp(cmd, "compact") == 0) {
+    int ret = vub_compact_index(client->sdb);
+    if (ret == 0) {
+      fprintf(client->stream, "ok: index compacted\n");
+    } else {
+      fprintf(client->stream, "error: compaction failed (%d)\n", ret);
+    }
+    fflush(client->stream);
+  } else if (strcmp(cmd, "begin_bulk") == 0) {
+    int ret = vub_begin_bulk_load(client->sdb);
+    fprintf(client->stream, ret == 0 ? "ok: bulk load started\n"
+                                     : "error: bulk load already active\n");
+    fflush(client->stream);
+  } else if (strcmp(cmd, "end_bulk") == 0) {
+    int ret = vub_end_bulk_load(client->sdb);
+    fprintf(client->stream, ret == 0 ? "ok: bulk load published\n"
+                                     : "error: bulk publication failed\n");
     fflush(client->stream);
   } else if (strcmp(cmd, "analyze_scoring_range") == 0) {
     char *low_str = strtok(NULL, " \t\r\n");
@@ -965,6 +984,24 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
         cmsgpack_add_string_to_map(resp, "message", "save failed");
       }
     }
+  } else if (strcmp(cmd, "compact") == 0) {
+    int ret = vub_compact_index(client->sdb);
+    cmsgpack_add_string_to_map(resp, "status", ret == 0 ? "ok" : "error");
+    if (ret != 0) {
+      cmsgpack_add_string_to_map(resp, "message", "compaction failed");
+    }
+  } else if (strcmp(cmd, "begin_bulk") == 0) {
+    int ret = vub_begin_bulk_load(client->sdb);
+    cmsgpack_add_string_to_map(resp, "status", ret == 0 ? "ok" : "error");
+    if (ret != 0) {
+      cmsgpack_add_string_to_map(resp, "message", "bulk load already active");
+    }
+  } else if (strcmp(cmd, "end_bulk") == 0) {
+    int ret = vub_end_bulk_load(client->sdb);
+    cmsgpack_add_string_to_map(resp, "status", ret == 0 ? "ok" : "error");
+    if (ret != 0) {
+      cmsgpack_add_string_to_map(resp, "message", "bulk publication failed");
+    }
   } else if (strcmp(cmd, "analyze_scoring_range") == 0) {
     cmsgpack *low_item = cmsgpack_get_map_item(req, "low_idx");
     cmsgpack *high_item = cmsgpack_get_map_item(req, "high_idx");
@@ -1289,6 +1326,8 @@ static int load_server_config(void *user, const char *section, const char *name,
     config->invalid |= !parse_config_int(value, &config->hnsw_ef_construction);
   } else if (strcmp(name, "hnsw-ef-search") == 0) {
     config->invalid |= !parse_config_int(value, &config->hnsw_ef_search);
+  } else if (strcmp(name, "hnsw-delta-limit") == 0) {
+    config->invalid |= !parse_config_int(value, &config->hnsw_delta_limit);
   }
   return 1;
 }
@@ -1349,6 +1388,7 @@ int main(int argc, char **argv) {
   config.hnsw_m = 16;
   config.hnsw_ef_construction = 100;
   config.hnsw_ef_search = 64;
+  config.hnsw_delta_limit = 4096;
 
   /* Parse configuration file */
   if (ini_parse(config_path, load_server_config, &config) != 0) {
@@ -1362,7 +1402,8 @@ int main(int argc, char **argv) {
       config.thread_count > 256 || config.hnsw_m < 2 || config.hnsw_m > 64 ||
       config.hnsw_ef_construction < config.hnsw_m ||
       config.hnsw_ef_construction > 4096 || config.hnsw_ef_search <= 0 ||
-      config.hnsw_ef_search > 4096) {
+      config.hnsw_ef_search > 4096 || config.hnsw_delta_limit <= 0 ||
+      config.hnsw_delta_limit > 1048576) {
     fprintf(stderr, "error: invalid server configuration\n");
     free(config.storage_file);
     free(config.bind_address);
@@ -1388,7 +1429,8 @@ int main(int argc, char **argv) {
                              .hnsw_m = config.hnsw_m,
                              .hnsw_ef_construction =
                                  config.hnsw_ef_construction,
-                             .hnsw_ef_search = config.hnsw_ef_search};
+                             .hnsw_ef_search = config.hnsw_ef_search,
+                             .hnsw_delta_limit = config.hnsw_delta_limit};
   vub_ctx_t *sdb = vub_init(&engine_cfg);
   if (!sdb) {
     fprintf(stderr, "error: failed to initialize vub engine\n");

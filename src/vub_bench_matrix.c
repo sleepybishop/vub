@@ -459,11 +459,12 @@ static void usage(const char *program) {
           "usage: %s [--entries N] [--operations N] [--writes N] "
           "[--threads N] [--segments N] [--top-k N] [--dimension N] "
           "[--hnsw-m N] [--hnsw-ef-construction N] "
-          "[--hnsw-ef-search N]\n",
+          "[--hnsw-ef-search N] [--hnsw-delta-limit N] [--scale-search]\n",
           program);
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   int entries = 2000;
   int operations = 1000;
   int writes = 50;
@@ -474,8 +475,14 @@ int main(int argc, char **argv) {
   int hnsw_m = 16;
   int hnsw_ef_construction = 100;
   int hnsw_ef_search = 64;
+  int hnsw_delta_limit = 4096;
+  int scale_search = 0;
   int i;
   for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--scale-search") == 0) {
+      scale_search = 1;
+      continue;
+    }
     int *target = NULL;
     if (strcmp(argv[i], "--entries") == 0) {
       target = &entries;
@@ -497,6 +504,8 @@ int main(int argc, char **argv) {
       target = &hnsw_ef_construction;
     } else if (strcmp(argv[i], "--hnsw-ef-search") == 0) {
       target = &hnsw_ef_search;
+    } else if (strcmp(argv[i], "--hnsw-delta-limit") == 0) {
+      target = &hnsw_delta_limit;
     } else {
       usage(argv[0]);
       return 2;
@@ -521,7 +530,8 @@ int main(int argc, char **argv) {
                          .storage_file = "vub_matrix_data.bin",
                          .hnsw_m = hnsw_m,
                          .hnsw_ef_construction = hnsw_ef_construction,
-                         .hnsw_ef_search = hnsw_ef_search};
+                         .hnsw_ef_search = hnsw_ef_search,
+                         .hnsw_delta_limit = hnsw_delta_limit};
   vub_ctx_t *ctx = vub_init(&config);
   if (!ctx) {
     fprintf(stderr, "error: vub_init failed\n");
@@ -530,7 +540,10 @@ int main(int argc, char **argv) {
 
   double ingest_start = monotonic_seconds();
   double ingest_cpu = process_cpu_seconds();
-  int populate_result = populate(ctx, entries, segments_per_entry, dimension);
+  int populate_result = vub_begin_bulk_load(ctx);
+  if (populate_result == 0) {
+    populate_result = populate(ctx, entries, segments_per_entry, dimension);
+  }
   double ingest_wall = monotonic_seconds() - ingest_start;
   printf("RESULT scenario=ingest operations=%d threads=1 parameter=%d "
          "throughput=%.2f avg_us=%.2f p50_us=0 p95_us=0 p99_us=0 "
@@ -540,6 +553,25 @@ int main(int argc, char **argv) {
          process_cpu_seconds() - ingest_cpu, ingest_wall, current_rss_kb(),
          populate_result != 0);
   if (populate_result != 0) {
+    vub_destroy(ctx);
+    return 1;
+  }
+
+  double compact_start = monotonic_seconds();
+  double compact_cpu = process_cpu_seconds();
+  int compact_result = vub_end_bulk_load(ctx);
+  double compact_wall = monotonic_seconds() - compact_start;
+  printf("RESULT scenario=index_compact operations=%d threads=1 parameter=%d "
+         "throughput=%.2f avg_us=%.2f p50_us=0 p95_us=0 p99_us=0 "
+         "cpu_s=%.6f wall_s=%.6f rss_kb=%ld recall_at_1=-1 failures=%d\n",
+         entries * segments_per_entry, hnsw_ef_construction,
+         compact_wall > 0.0
+             ? (double)(entries * segments_per_entry) / compact_wall
+             : 0.0,
+         compact_wall * 1e6 / (double)(entries * segments_per_entry),
+         process_cpu_seconds() - compact_cpu, compact_wall, current_rss_kb(),
+         compact_result != 0);
+  if (compact_result != 0) {
     vub_destroy(ctx);
     return 1;
   }
@@ -573,6 +605,9 @@ int main(int argc, char **argv) {
   int case_count = (int)(sizeof(query_cases) / sizeof(query_cases[0]));
   int total_segments = entries * segments_per_entry;
   for (i = 0; i < case_count; i++) {
+    if (scale_search && query_cases[i].kind != BENCH_EXACT) {
+      continue;
+    }
     bench_stats_t stats = run_query_benchmark(
         ctx, query_cases[i].kind, queries, expected_ids, operations, dimension,
         top_k, threads, total_segments, 0.0);
@@ -589,49 +624,51 @@ int main(int argc, char **argv) {
     print_result(scenario, &stats, operations, threads, hnsw_search_widths[i]);
   }
 
-  const double range_fractions[] = {0.001, 0.01, 0.1, 1.0};
-  for (i = 0; i < 4; i++) {
-    bench_stats_t stats = run_query_benchmark(
-        ctx, BENCH_RANGE, queries, expected_ids, operations, dimension, top_k,
-        threads, total_segments, range_fractions[i]);
-    char scenario[64];
-    snprintf(scenario, sizeof(scenario), "range_%.3f", range_fractions[i]);
-    print_result(scenario, &stats, operations, threads, range_fractions[i]);
+  if (!scale_search) {
+    const double range_fractions[] = {0.001, 0.01, 0.1, 1.0};
+    for (i = 0; i < 4; i++) {
+      bench_stats_t stats = run_query_benchmark(
+          ctx, BENCH_RANGE, queries, expected_ids, operations, dimension, top_k,
+          threads, total_segments, range_fractions[i]);
+      char scenario[64];
+      snprintf(scenario, sizeof(scenario), "range_%.3f", range_fractions[i]);
+      print_result(scenario, &stats, operations, threads, range_fractions[i]);
+    }
+
+    bench_stats_t mixed_writes;
+    bench_stats_t mixed_reads = run_mixed_benchmark(
+        ctx, queries, expected_ids, operations, dimension, top_k, threads,
+        total_segments, writes, entries, &mixed_writes);
+    print_result("mixed_read", &mixed_reads, operations, threads, writes);
+    print_result("mixed_replace", &mixed_writes, writes, 1, threads);
+
+    bench_stats_t replacement =
+        run_replacement_benchmark(ctx, writes, entries, dimension);
+    print_result("replace", &replacement, writes, 1, 0.0);
+
+    double save_start = monotonic_seconds();
+    double save_cpu = process_cpu_seconds();
+    int save_result = vub_save(ctx, "vub_matrix_data.bin");
+    double save_wall = monotonic_seconds() - save_start;
+    printf("RESULT scenario=save operations=1 threads=1 parameter=0 "
+           "throughput=%.2f avg_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f "
+           "cpu_s=%.6f wall_s=%.6f rss_kb=%ld recall_at_1=-1 failures=%d\n",
+           1.0 / save_wall, save_wall * 1e6, save_wall * 1e6, save_wall * 1e6,
+           save_wall * 1e6, process_cpu_seconds() - save_cpu, save_wall,
+           current_rss_kb(), save_result != 0);
+
+    double load_start = monotonic_seconds();
+    double load_cpu = process_cpu_seconds();
+    int load_result =
+        save_result == 0 ? vub_load(ctx, "vub_matrix_data.bin") : -1;
+    double load_wall = monotonic_seconds() - load_start;
+    printf("RESULT scenario=load operations=1 threads=1 parameter=0 "
+           "throughput=%.2f avg_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f "
+           "cpu_s=%.6f wall_s=%.6f rss_kb=%ld recall_at_1=-1 failures=%d\n",
+           1.0 / load_wall, load_wall * 1e6, load_wall * 1e6, load_wall * 1e6,
+           load_wall * 1e6, process_cpu_seconds() - load_cpu, load_wall,
+           current_rss_kb(), load_result != 0);
   }
-
-  bench_stats_t mixed_writes;
-  bench_stats_t mixed_reads = run_mixed_benchmark(
-      ctx, queries, expected_ids, operations, dimension, top_k, threads,
-      total_segments, writes, entries, &mixed_writes);
-  print_result("mixed_read", &mixed_reads, operations, threads, writes);
-  print_result("mixed_replace", &mixed_writes, writes, 1, threads);
-
-  bench_stats_t replacement =
-      run_replacement_benchmark(ctx, writes, entries, dimension);
-  print_result("replace", &replacement, writes, 1, 0.0);
-
-  double save_start = monotonic_seconds();
-  double save_cpu = process_cpu_seconds();
-  int save_result = vub_save(ctx, "vub_matrix_data.bin");
-  double save_wall = monotonic_seconds() - save_start;
-  printf("RESULT scenario=save operations=1 threads=1 parameter=0 "
-         "throughput=%.2f avg_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f "
-         "cpu_s=%.6f wall_s=%.6f rss_kb=%ld recall_at_1=-1 failures=%d\n",
-         1.0 / save_wall, save_wall * 1e6, save_wall * 1e6, save_wall * 1e6,
-         save_wall * 1e6, process_cpu_seconds() - save_cpu, save_wall,
-         current_rss_kb(), save_result != 0);
-
-  double load_start = monotonic_seconds();
-  double load_cpu = process_cpu_seconds();
-  int load_result =
-      save_result == 0 ? vub_load(ctx, "vub_matrix_data.bin") : -1;
-  double load_wall = monotonic_seconds() - load_start;
-  printf("RESULT scenario=load operations=1 threads=1 parameter=0 "
-         "throughput=%.2f avg_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f "
-         "cpu_s=%.6f wall_s=%.6f rss_kb=%ld recall_at_1=-1 failures=%d\n",
-         1.0 / load_wall, load_wall * 1e6, load_wall * 1e6, load_wall * 1e6,
-         load_wall * 1e6, process_cpu_seconds() - load_cpu, load_wall,
-         current_rss_kb(), load_result != 0);
 
   free(queries);
   free(expected_ids);

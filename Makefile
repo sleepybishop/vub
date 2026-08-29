@@ -77,6 +77,12 @@ clean:
 check: all
 	cd src && prove -v ../t/
 
-.PHONY: all clean check indent
+bench-100k: src/vub_bench_matrix
+	./src/vub_bench_matrix --entries 100000 --operations 200 --writes 1 --threads 4 --segments 1 --dimension 128 --hnsw-delta-limit 1048576 --scale-search
+
+bench-1m: src/vub_bench_matrix
+	./src/vub_bench_matrix --entries 1000000 --operations 50 --writes 1 --threads 4 --segments 1 --dimension 128 --hnsw-delta-limit 1048576 --scale-search
+
+.PHONY: all clean check indent bench-100k bench-1m
 
 -include $(wildcard src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d deps/augments/src/*.d)
