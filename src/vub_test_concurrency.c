@@ -30,7 +30,9 @@ static void *reader_main(void *opaque) {
   int i;
   for (i = 0; i < READER_ITERATIONS; i++) {
     vub_query_result_t result = {0};
-    int count = vub_query(arg->ctx, arg->vector, NULL, 1, &result);
+    int count = (i & 1)
+                    ? vub_query_hnsw(arg->ctx, arg->vector, NULL, 1, &result)
+                    : vub_query(arg->ctx, arg->vector, NULL, 1, &result);
     if (count != 1 || !result.id || strcmp(result.id, "shared") != 0) {
       __atomic_add_fetch(&arg->failures, 1, __ATOMIC_RELAXED);
     }
@@ -107,8 +109,9 @@ int main(void) {
   if (created) {
     pthread_join(writer, NULL);
   }
-  check(created && __atomic_load_n(&arg.failures, __ATOMIC_RELAXED) == 0, 4,
-        "completes concurrent queries and replacements consistently");
+  check(
+      created && __atomic_load_n(&arg.failures, __ATOMIC_RELAXED) == 0, 4,
+      "completes concurrent exact/HNSW queries and replacements consistently");
 
   vub_query_result_t final_result = {0};
   int final_count = vub_query(ctx, vector, NULL, 1, &final_result);
@@ -141,16 +144,14 @@ int main(void) {
                             .segment_count = bulk_segment_count};
   pthread_t bulk_writer;
   int bulk_created =
-      progress_ok && pthread_create(&bulk_writer, NULL, bulk_writer_main,
-                                    &bulk) == 0;
-  while (bulk_created &&
-         !__atomic_load_n(&bulk.started, __ATOMIC_ACQUIRE)) {
+      progress_ok &&
+      pthread_create(&bulk_writer, NULL, bulk_writer_main, &bulk) == 0;
+  while (bulk_created && !__atomic_load_n(&bulk.started, __ATOMIC_ACQUIRE)) {
     sched_yield();
   }
 
   int observed_writer_lock = 0;
-  while (bulk_created &&
-         !__atomic_load_n(&bulk.done, __ATOMIC_ACQUIRE)) {
+  while (bulk_created && !__atomic_load_n(&bulk.done, __ATOMIC_ACQUIRE)) {
     int lock_result = pthread_mutex_trylock(&ctx->writer_mutex);
     if (lock_result == EBUSY) {
       observed_writer_lock = 1;

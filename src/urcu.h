@@ -96,8 +96,7 @@ static inline void urcu_read_lock(urcu_t *rcu) {
   __atomic_store_n(&rcu->readers[idx].active, true, __ATOMIC_SEQ_CST);
   /* Publication pointers are loaded after the active flag becomes visible. */
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  urcu_reader_state =
-      __atomic_load_n(&rcu->published_state, __ATOMIC_SEQ_CST);
+  urcu_reader_state = __atomic_load_n(&rcu->published_state, __ATOMIC_SEQ_CST);
 }
 
 /* Exit an RCU read-side critical section. */
@@ -176,8 +175,7 @@ int urcu_register_thread(urcu_t *rcu) {
   int idx = -1;
   for (int i = 0; i < URCU_MAX_THREADS; i++) {
     bool active = __atomic_load_n(&rcu->readers[i].active, __ATOMIC_SEQ_CST);
-    uint64_t epoch =
-        __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
+    uint64_t epoch = __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
     if (!active && epoch == 0) {
       idx = i;
       break;
@@ -242,8 +240,7 @@ void urcu_gc(urcu_t *rcu) {
     uint64_t registered_epoch =
         __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
     if (registered_epoch != 0) {
-      bool active = __atomic_load_n(&rcu->readers[i].active,
-                                    __ATOMIC_SEQ_CST);
+      bool active = __atomic_load_n(&rcu->readers[i].active, __ATOMIC_SEQ_CST);
       if (active) {
         uint64_t r_epoch =
             __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
