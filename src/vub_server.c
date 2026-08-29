@@ -56,6 +56,9 @@ typedef struct {
   int port;
   char *socket_file;
   int thread_count;
+  int hnsw_m;
+  int hnsw_ef_construction;
+  int hnsw_ef_search;
   int invalid;
 } server_config_t;
 
@@ -180,12 +183,11 @@ static void handle_text_command(client_ctx_t *client, char *cmd_line) {
     fprintf(client->stream, "dimension: %d\n", client->sdb->dimension);
     fprintf(client->stream, "count: %d\n", count);
     fprintf(client->stream, "max_entries: %d\n", client->sdb->max_entries);
-    fprintf(client->stream, "metric: %s\n",
-            metric == VUB_METRIC_COSINE
-                ? "cosine"
-                : (metric == VUB_METRIC_EUCLIDEAN
-                       ? "euclidean"
-                       : "dot_product"));
+    fprintf(
+        client->stream, "metric: %s\n",
+        metric == VUB_METRIC_COSINE
+            ? "cosine"
+            : (metric == VUB_METRIC_EUCLIDEAN ? "euclidean" : "dot_product"));
     fflush(client->stream);
   } else if (strcmp(cmd, "ping") == 0) {
     fprintf(client->stream, "pong\n");
@@ -416,8 +418,7 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
         resp, "metric",
         metric == VUB_METRIC_COSINE
             ? "cosine"
-            : (metric == VUB_METRIC_EUCLIDEAN ? "euclidean"
-                                              : "dot_product"));
+            : (metric == VUB_METRIC_EUCLIDEAN ? "euclidean" : "dot_product"));
   } else if (strcmp(cmd, "insert") == 0) {
     cmsgpack *id_item = cmsgpack_get_map_item(req, "id");
     cmsgpack *vec_item = cmsgpack_get_map_item(req, "vector");
@@ -837,7 +838,20 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
                   : NULL;
 
           int count = 0;
-          if (strategy && strcmp(strategy, "sliced_lsh") == 0) {
+          if (strategy && strcmp(strategy, "exact") == 0) {
+            count =
+                vub_query_exact(client->sdb, vec, filter_tag, top_k, results);
+          } else if (strategy && (strcmp(strategy, "lsh") == 0 ||
+                                  strcmp(strategy, "approx") == 0)) {
+            cmsgpack *candidate_item =
+                cmsgpack_get_map_item(req, "candidate_limit");
+            int candidate_limit =
+                candidate_item && candidate_item->type == CMSGPACK_INT
+                    ? bounded_top_k(candidate_item->valueint, 100)
+                    : 100;
+            count = vub_query_approx(client->sdb, vec, filter_tag, top_k,
+                                     candidate_limit, results);
+          } else if (strategy && strcmp(strategy, "sliced_lsh") == 0) {
             cmsgpack *slices_item =
                 cmsgpack_get_map_item(req, "min_matching_slices");
             int min_matching_slices =
@@ -854,8 +868,15 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
             count = vub_query_pooled_coarse(client->sdb, vec, filter_tag, top_k,
                                             pool_factor, results);
           } else if (strategy && strcmp(strategy, "hnsw") == 0) {
-            count =
-                vub_query_hnsw(client->sdb, vec, filter_tag, top_k, results);
+            cmsgpack *ef_item = cmsgpack_get_map_item(req, "ef_search");
+            if (ef_item && ef_item->type == CMSGPACK_INT) {
+              int ef_search = bounded_top_k(ef_item->valueint, 64);
+              count = vub_query_hnsw_ef(client->sdb, vec, filter_tag, top_k,
+                                        ef_search, results);
+            } else {
+              count =
+                  vub_query_hnsw(client->sdb, vec, filter_tag, top_k, results);
+            }
           } else if (strategy && strcmp(strategy, "sq8") == 0) {
             count = vub_query_sq8(client->sdb, vec, filter_tag, top_k, results);
           } else if (strategy && strcmp(strategy, "hybrid") == 0) {
@@ -1262,6 +1283,12 @@ static int load_server_config(void *user, const char *section, const char *name,
     config->socket_file = strdup(value);
   } else if (strcmp(name, "thread-count") == 0) {
     config->invalid |= !parse_config_int(value, &config->thread_count);
+  } else if (strcmp(name, "hnsw-m") == 0) {
+    config->invalid |= !parse_config_int(value, &config->hnsw_m);
+  } else if (strcmp(name, "hnsw-ef-construction") == 0) {
+    config->invalid |= !parse_config_int(value, &config->hnsw_ef_construction);
+  } else if (strcmp(name, "hnsw-ef-search") == 0) {
+    config->invalid |= !parse_config_int(value, &config->hnsw_ef_search);
   }
   return 1;
 }
@@ -1319,6 +1346,9 @@ int main(int argc, char **argv) {
   config.port = 8000;
   config.socket_file = strdup("sockets/vub.sock");
   config.thread_count = 4;
+  config.hnsw_m = 16;
+  config.hnsw_ef_construction = 100;
+  config.hnsw_ef_search = 64;
 
   /* Parse configuration file */
   if (ini_parse(config_path, load_server_config, &config) != 0) {
@@ -1329,7 +1359,10 @@ int main(int argc, char **argv) {
   if (config.invalid || !config.storage_file || !config.bind_address ||
       !config.socket_file || config.dimension <= 0 || config.max_entries <= 0 ||
       config.port <= 0 || config.port > 65535 || config.thread_count <= 0 ||
-      config.thread_count > 256) {
+      config.thread_count > 256 || config.hnsw_m < 2 || config.hnsw_m > 64 ||
+      config.hnsw_ef_construction < config.hnsw_m ||
+      config.hnsw_ef_construction > 4096 || config.hnsw_ef_search <= 0 ||
+      config.hnsw_ef_search > 4096) {
     fprintf(stderr, "error: invalid server configuration\n");
     free(config.storage_file);
     free(config.bind_address);
@@ -1351,7 +1384,11 @@ int main(int argc, char **argv) {
   vub_config_t engine_cfg = {.dimension = config.dimension,
                              .max_entries = config.max_entries,
                              .metric = config.metric,
-                             .storage_file = config.storage_file};
+                             .storage_file = config.storage_file,
+                             .hnsw_m = config.hnsw_m,
+                             .hnsw_ef_construction =
+                                 config.hnsw_ef_construction,
+                             .hnsw_ef_search = config.hnsw_ef_search};
   vub_ctx_t *sdb = vub_init(&engine_cfg);
   if (!sdb) {
     fprintf(stderr, "error: failed to initialize vub engine\n");

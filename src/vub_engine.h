@@ -30,7 +30,10 @@ typedef struct {
   int max_entries;
   vub_metric_t metric;
   char *storage_file;
-  int max_hash_frequency; /* Threshold for HeavyKeeper noise pruning */
+  int max_hash_frequency;   /* Threshold for HeavyKeeper noise pruning */
+  int hnsw_m;               /* Connections per HNSW layer; 0 selects 16. */
+  int hnsw_ef_construction; /* Build beam width; 0 selects 100. */
+  int hnsw_ef_search;       /* Query beam width; 0 selects 64. */
 } vub_config_t;
 
 /* Database segment within a document */
@@ -39,6 +42,7 @@ typedef struct {
   uint8_t *quantized_vector; /* SQ8 quantized representation */
   uint32_t coarse_sig;       /* Coarse LSH bit-signature */
   uint32_t sliced_sig;       /* Dimension-sliced LSH signature */
+  float vector_norm;         /* Cached L2 norm for cosine search. */
 
   /* Location Metadata */
   float start_time; /* Timestamp in seconds */
@@ -100,12 +104,13 @@ typedef struct vub_entry {
 /* Define the RB Tree for lookup by ID */
 RB_HEAD(vub_tree, vub_entry);
 
-/* NSW Graph node representing a segment */
+/* HNSW node metadata. Layer adjacency is stored contiguously by the owning
+ * immutable read view, starting at layer_offset. */
 typedef struct {
   int entry_idx;
   int segment_idx;
-  int neighbors[8];
-  int neighbor_count;
+  int level;
+  size_t layer_offset;
 } vub_graph_node_t;
 
 typedef struct vub_tree_arena_page {
@@ -164,10 +169,18 @@ typedef struct {
   struct vub_inv_tree
       inv_tree_head; /* Inverted index for sparse sequence lookup */
 
-  /* Navigable Small World (NSW) Graph Index */
+  /* Hierarchical Navigable Small World graph index */
   vub_graph_node_t *graph_nodes;
   int graph_nodes_count;
   int graph_nodes_capacity;
+  uint16_t *graph_neighbor_counts;
+  int *graph_neighbors;
+  size_t graph_layer_slots;
+  int hnsw_entry_point;
+  int hnsw_max_level;
+  int hnsw_m;
+  int hnsw_ef_construction;
+  int hnsw_ef_search;
 
   vub_indices_t *indices; /* Container for augmented index trees */
 
@@ -212,6 +225,12 @@ int vub_delete(vub_ctx_t *ctx, const char *id);
 vub_entry_t *vub_find(vub_ctx_t *ctx, const char *id);
 int vub_query(vub_ctx_t *ctx, const float *query_vector, const char *filter_tag,
               int top_k, vub_query_result_t *results);
+int vub_query_exact(vub_ctx_t *ctx, const float *query_vector,
+                    const char *filter_tag, int top_k,
+                    vub_query_result_t *results);
+int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
+                     const char *filter_tag, int top_k, int candidate_limit,
+                     vub_query_result_t *results);
 int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
                      const char *filter_tag, int top_k,
                      float early_term_threshold, vub_query_result_t *results);
@@ -224,6 +243,9 @@ int vub_query_pooled_coarse(vub_ctx_t *ctx, const float *query_vector,
 int vub_query_hnsw(vub_ctx_t *ctx, const float *query_vector,
                    const char *filter_tag, int top_k,
                    vub_query_result_t *results);
+int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
+                      const char *filter_tag, int top_k, int ef_search,
+                      vub_query_result_t *results);
 int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
                   const char *filter_tag, int top_k,
                   vub_query_result_t *results);
