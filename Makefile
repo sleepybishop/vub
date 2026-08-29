@@ -1,7 +1,7 @@
 # Makefile for compiling the vub project
 
 CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -g -O2 -D_GNU_SOURCE -DPICOEV=1
+CFLAGS = -Wall -Wextra -std=c99 -g -O2 -MMD -MP -D_GNU_SOURCE -DPICOEV=1
 CFLAGS += -I./deps/picoev -I./deps/inih -I./deps/bsd -I./deps/cmsgpack -I./deps/vex -isystem ./deps/augments/src
 
 LDFLAGS = -lm -lpthread
@@ -22,7 +22,7 @@ ENGINE_OBJS = \
     deps/augments/src/max_subarray.o \
     deps/augments/src/hash_tree.o
 
-TARGETS = src/vub_server src/vub_tool src/vub_bench src/vub_test_sequence src/vub_test_features src/vub_test_ekg
+TARGETS = src/vub_server src/vub_tool src/vub_bench src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency
 
 all: $(TARGETS)
 
@@ -53,11 +53,18 @@ src/vub_test_ekg: src/vub_test_ekg.o $(ENGINE_OBJS) $(DEPS_OBJS)
 src/vub_test_features: src/vub_test_features.o $(ENGINE_OBJS) $(DEPS_OBJS) deps/vex/libvex.a
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
+src/vub_test_robustness: src/vub_test_robustness.o $(ENGINE_OBJS) $(DEPS_OBJS)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+src/vub_test_concurrency: src/vub_test_concurrency.o $(ENGINE_OBJS) $(DEPS_OBJS)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
 indent:
 	clang-format -i src/*.c src/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h 2>/dev/null || true
 
 clean:
-	rm -f src/*.o src/vub_server src/vub_tool src/vub_bench src/vub_test_sequence src/vub_test_features src/vub_test_ekg
+	rm -f src/*.o src/vub_server src/vub_tool src/vub_bench src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency
+	rm -f src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d deps/augments/src/*.d
 	rm -f deps/picoev/*.o deps/inih/*.o deps/cmsgpack/*.o deps/augments/src/*.o
 	$(MAKE) -C deps/vex clean
 
@@ -65,3 +72,5 @@ check: all
 	cd src && prove -v ../t/
 
 .PHONY: all clean check indent
+
+-include $(wildcard src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d deps/augments/src/*.d)
