@@ -3203,25 +3203,10 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
     return -2;
   }
 
-  /* Pre-compute dequantization look-up table (LUT) for Asymmetric Distance
-   * Computation (ADC) */
-  float *lut = malloc(ctx->dimension * 256 * sizeof(float));
-  if (!lut) {
-    free(scores);
-    urcu_read_unlock(&ctx->rcu);
-    return -2;
-  }
-
-  for (d = 0; d < ctx->dimension; d++) {
-    int b;
-    for (b = 0; b < 256; b++) {
-      float dequantized_val = -1.0f + 2.0f * ((float)b / 255.0f);
-      if (ctx->metric == VUB_METRIC_EUCLIDEAN) {
-        float diff = query_vector[d] - dequantized_val;
-        lut[d * 256 + b] = diff * diff;
-      } else {
-        lut[d * 256 + b] = query_vector[d] * dequantized_val;
-      }
+  float query_sum = 0.0f;
+  if (ctx->metric != VUB_METRIC_EUCLIDEAN) {
+    for (d = 0; d < ctx->dimension; d++) {
+      query_sum += query_vector[d];
     }
   }
 
@@ -3239,17 +3224,23 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
 
       float score = 0.0f;
       if (seg->quantized_vector) {
-        /* ADC fast similarity computation using the pre-computed look-up table
-         */
+        /* Direct dequantization keeps both inputs sequential in memory. A
+         * per-query dimension-by-256 LUT was larger than L1 and cost more to
+         * construct and probe than these arithmetic operations. */
         float sum = 0.0f;
-        for (d = 0; d < ctx->dimension; d++) {
-          uint8_t b = seg->quantized_vector[d];
-          sum += lut[d * 256 + b];
-        }
         if (ctx->metric == VUB_METRIC_EUCLIDEAN) {
+          for (d = 0; d < ctx->dimension; d++) {
+            float value = -1.0f + (2.0f / 255.0f) *
+                                      (float)seg->quantized_vector[d];
+            float diff = query_vector[d] - value;
+            sum += diff * diff;
+          }
           score = sqrtf(sum);
         } else {
-          score = sum;
+          for (d = 0; d < ctx->dimension; d++) {
+            sum += query_vector[d] * (float)seg->quantized_vector[d];
+          }
+          score = -query_sum + (2.0f / 255.0f) * sum;
         }
       } else {
         /* Fallback to full floating-point metric if vector is not quantized */
@@ -3274,7 +3265,6 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
 
   int matching_segments = idx;
   if (matching_segments == 0) {
-    free(lut);
     free(scores);
     urcu_read_unlock(&ctx->rcu);
     return 0;
@@ -3303,7 +3293,6 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
     results[i].end_col = seg->end_col;
   }
 
-  free(lut);
   free(scores);
   urcu_read_unlock(&ctx->rcu);
   return count;

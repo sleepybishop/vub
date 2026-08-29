@@ -38,6 +38,7 @@ typedef struct {
   float *vector;
   uint8_t *quantized_vector; /* SQ8 quantized representation */
   uint32_t coarse_sig;       /* Coarse LSH bit-signature */
+  uint32_t sliced_sig;       /* Dimension-sliced LSH signature */
 
   /* Location Metadata */
   float start_time; /* Timestamp in seconds */
