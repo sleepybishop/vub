@@ -1,7 +1,11 @@
 #include "vub_arena.h"
+#include <stdint.h>
 #include <string.h>
 
 vub_arena_t *vub_arena_create(size_t page_size) {
+  if (page_size <= sizeof(vub_page_t)) {
+    return NULL;
+  }
   vub_arena_t *arena = malloc(sizeof(vub_arena_t));
   if (!arena) {
     return NULL;
@@ -13,6 +17,10 @@ vub_arena_t *vub_arena_create(size_t page_size) {
 }
 
 void *vub_arena_alloc(vub_arena_t *arena, size_t size) {
+  if (!arena || size == 0 || size > SIZE_MAX - 7) {
+    return NULL;
+  }
+
   /* Align size to 8 bytes */
   size = (size + 7) & ~7;
 
@@ -20,6 +28,9 @@ void *vub_arena_alloc(vub_arena_t *arena, size_t size) {
   if (!page || page->offset + size > page->size) {
     /* Allocate a new page */
     size_t next_page_size = arena->page_size;
+    if (size > SIZE_MAX - sizeof(vub_page_t)) {
+      return NULL;
+    }
     if (size > next_page_size - sizeof(vub_page_t)) {
       next_page_size = size + sizeof(vub_page_t);
     }

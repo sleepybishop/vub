@@ -117,7 +117,8 @@ static inline int heap_update(min_heap_t *heap, const char *item,
   if (!heap_full(heap)) {
     heap_item_t new_item;
     new_item.fingerprint = fingerprint;
-    strcpy(new_item.item, item);
+    strncpy(new_item.item, item, sizeof(new_item.item) - 1);
+    new_item.item[sizeof(new_item.item) - 1] = '\0';
     new_item.count = count;
     heap_push(heap, new_item);
     return 1;
@@ -125,7 +126,8 @@ static inline int heap_update(min_heap_t *heap, const char *item,
 
   // Replace root min
   heap->items[0].fingerprint = fingerprint;
-  strcpy(heap->items[0].item, item);
+  strncpy(heap->items[0].item, item, sizeof(heap->items[0].item) - 1);
+  heap->items[0].item[sizeof(heap->items[0].item) - 1] = '\0';
   heap->items[0].count = count;
   heapify_down(heap, 0);
   return 1;
@@ -258,7 +260,14 @@ static inline int find_nonzero_minimum_count(bucket_t *b,
 static inline shk_t *shk_new(uint32_t k, uint32_t window_size, uint32_t width,
                              uint32_t depth, float decay,
                              uint32_t bucket_history_length) {
-  shk_t *sketch = malloc(sizeof(shk_t));
+  if (k == 0 || width == 0 || depth == 0 || bucket_history_length == 0 ||
+      width > UINT32_MAX / depth) {
+    return NULL;
+  }
+  shk_t *sketch = calloc(1, sizeof(shk_t));
+  if (!sketch) {
+    return NULL;
+  }
   sketch->K = k;
   sketch->width = width;
   sketch->depth = depth;
@@ -271,10 +280,22 @@ static inline shk_t *shk_new(uint32_t k, uint32_t window_size, uint32_t width,
   sketch->next_bucket_to_expire_index = 0;
 
   uint32_t num_buckets = width * depth;
-  sketch->buckets = malloc(num_buckets * sizeof(bucket_t));
+  sketch->buckets = calloc(num_buckets, sizeof(bucket_t));
+  if (!sketch->buckets) {
+    free(sketch);
+    return NULL;
+  }
   for (uint32_t i = 0; i < num_buckets; i++) {
     sketch->buckets[i].fingerprint = 0;
     sketch->buckets[i].counts = calloc(bucket_history_length, sizeof(uint32_t));
+    if (!sketch->buckets[i].counts) {
+      while (i > 0) {
+        free(sketch->buckets[--i].counts);
+      }
+      free(sketch->buckets);
+      free(sketch);
+      return NULL;
+    }
     sketch->buckets[i].first = 0;
     sketch->buckets[i].counts_sum = 0;
   }
@@ -282,6 +303,14 @@ static inline shk_t *shk_new(uint32_t k, uint32_t window_size, uint32_t width,
   sketch->heap.K = k;
   sketch->heap.size = 0;
   sketch->heap.items = malloc(k * sizeof(heap_item_t));
+  if (!sketch->heap.items) {
+    for (uint32_t i = 0; i < num_buckets; i++) {
+      free(sketch->buckets[i].counts);
+    }
+    free(sketch->buckets);
+    free(sketch);
+    return NULL;
+  }
 
   return sketch;
 }

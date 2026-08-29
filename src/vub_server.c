@@ -1,7 +1,8 @@
 #include <arpa/inet.h>
-#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -20,6 +21,8 @@
 #define BACKLOG 512
 #define MAX_FDS 8192
 #define TIMEOUT_SECS 10
+#define MAX_REQUEST_BYTES (1024 * 1024)
+#define MAX_QUERY_RESULTS 10000
 
 typedef struct {
   int used;
@@ -53,25 +56,46 @@ typedef struct {
   int port;
   char *socket_file;
   int thread_count;
+  int invalid;
 } server_config_t;
 
 /* Signal flag to stop the server */
-static volatile int server_done = 0;
+static int server_done = 0;
 
-static void setup_sock(int fd) {
-  int r = fcntl(fd, F_SETFL, O_NONBLOCK);
-  assert(r == 0);
+static int server_is_done(void) {
+  return __atomic_load_n(&server_done, __ATOMIC_ACQUIRE);
+}
+
+static void mark_server_done(void) {
+  __atomic_store_n(&server_done, 1, __ATOMIC_RELEASE);
+}
+
+static int worker_is_done(worker_ctx_t *worker) {
+  return __atomic_load_n(&worker->done, __ATOMIC_ACQUIRE);
+}
+
+static void mark_worker_done(worker_ctx_t *worker) {
+  __atomic_store_n(&worker->done, 1, __ATOMIC_RELEASE);
+}
+
+static int setup_sock(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags == -1 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+    return -1;
+  }
+  return 0;
 }
 
 static void close_conn(picoev_loop *loop, client_ctx_t *client) {
   picoev_del(loop, client->fd);
-  close(client->fd);
 
   if (client->in.alloc > 0) {
     free(client->in.buf);
   }
   if (client->stream) {
     fclose(client->stream);
+  } else {
+    close(client->fd);
   }
   free(client);
 }
@@ -87,13 +111,56 @@ static float get_as_float(cmsgpack *item) {
   return 0.0f;
 }
 
+static int bounded_top_k(long long requested, int fallback) {
+  if (requested <= 0) {
+    return fallback;
+  }
+  if (requested > MAX_QUERY_RESULTS) {
+    return MAX_QUERY_RESULTS;
+  }
+  return (int)requested;
+}
+
+static int parse_config_int(const char *value, int *out) {
+  char *end = NULL;
+  errno = 0;
+  long parsed = strtol(value, &end, 10);
+  if (!value[0] || !end || *end != '\0' || errno == ERANGE ||
+      parsed < INT_MIN || parsed > INT_MAX) {
+    return 0;
+  }
+  *out = (int)parsed;
+  return 1;
+}
+
 /* Parse a float vector from a comma-separated text string */
 static int parse_text_vector(const char *str, float *vector, int expected_dim) {
+  if (!str || !vector || expected_dim <= 0) {
+    return -1;
+  }
   int count = 0;
   char *copy = strdup(str);
+  if (!copy) {
+    return -1;
+  }
   char *token = strtok(copy, ",");
-  while (token && count < expected_dim) {
-    vector[count++] = (float)atof(token);
+  while (token) {
+    if (count >= expected_dim) {
+      free(copy);
+      return expected_dim + 1;
+    }
+    char *end = NULL;
+    errno = 0;
+    float value = strtof(token, &end);
+    while (end && (*end == ' ' || *end == '\t')) {
+      end++;
+    }
+    if (end == token || !end || *end != '\0' || errno == ERANGE ||
+        !isfinite(value)) {
+      free(copy);
+      return -1;
+    }
+    vector[count++] = value;
     token = strtok(NULL, ",");
   }
   free(copy);
@@ -107,18 +174,18 @@ static void handle_text_command(client_ctx_t *client, char *cmd_line) {
     return;
 
   if (strcmp(cmd, "status") == 0) {
-    urcu_read_lock(&client->sdb->rcu);
+    int count = vub_count(client->sdb);
+    vub_metric_t metric = vub_metric(client->sdb);
     fprintf(client->stream, "status: ok\n");
     fprintf(client->stream, "dimension: %d\n", client->sdb->dimension);
-    fprintf(client->stream, "count: %d\n", client->sdb->current_count);
+    fprintf(client->stream, "count: %d\n", count);
     fprintf(client->stream, "max_entries: %d\n", client->sdb->max_entries);
     fprintf(client->stream, "metric: %s\n",
-            client->sdb->metric == VUB_METRIC_COSINE
+            metric == VUB_METRIC_COSINE
                 ? "cosine"
-                : (client->sdb->metric == VUB_METRIC_EUCLIDEAN
+                : (metric == VUB_METRIC_EUCLIDEAN
                        ? "euclidean"
                        : "dot_product"));
-    urcu_read_unlock(&client->sdb->rcu);
     fflush(client->stream);
   } else if (strcmp(cmd, "ping") == 0) {
     fprintf(client->stream, "pong\n");
@@ -184,9 +251,13 @@ static void handle_text_command(client_ctx_t *client, char *cmd_line) {
       return;
     }
 
-    int top_k = top_k_str ? atoi(top_k_str) : 5;
-    if (top_k <= 0)
-      top_k = 5;
+    int parsed_top_k = 5;
+    if (top_k_str && !parse_config_int(top_k_str, &parsed_top_k)) {
+      fprintf(client->stream, "error: invalid top_k\n");
+      fflush(client->stream);
+      return;
+    }
+    int top_k = bounded_top_k(parsed_top_k, 5);
 
     float *vec = malloc(client->sdb->dimension * sizeof(float));
     if (!vec) {
@@ -228,7 +299,7 @@ static void handle_text_command(client_ctx_t *client, char *cmd_line) {
                 results[i].end_time, results[i].start_offset,
                 results[i].end_offset, results[i].start_line,
                 results[i].start_col, results[i].end_line, results[i].end_col);
-        free(results[i].id);
+        vub_query_result_free(&results[i]);
       }
     }
     free(results);
@@ -335,18 +406,18 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
   cmsgpack *resp = cmsgpack_create_map();
 
   if (strcmp(cmd, "status") == 0) {
-    urcu_read_lock(&client->sdb->rcu);
+    int count = vub_count(client->sdb);
+    vub_metric_t metric = vub_metric(client->sdb);
     cmsgpack_add_string_to_map(resp, "status", "ok");
     cmsgpack_add_number_to_map(resp, "dimension", client->sdb->dimension);
-    cmsgpack_add_number_to_map(resp, "count", client->sdb->current_count);
+    cmsgpack_add_number_to_map(resp, "count", count);
     cmsgpack_add_number_to_map(resp, "max_entries", client->sdb->max_entries);
     cmsgpack_add_string_to_map(
         resp, "metric",
-        client->sdb->metric == VUB_METRIC_COSINE
+        metric == VUB_METRIC_COSINE
             ? "cosine"
-            : (client->sdb->metric == VUB_METRIC_EUCLIDEAN ? "euclidean"
-                                                           : "dot_product"));
-    urcu_read_unlock(&client->sdb->rcu);
+            : (metric == VUB_METRIC_EUCLIDEAN ? "euclidean"
+                                              : "dot_product"));
   } else if (strcmp(cmd, "insert") == 0) {
     cmsgpack *id_item = cmsgpack_get_map_item(req, "id");
     cmsgpack *vec_item = cmsgpack_get_map_item(req, "vector");
@@ -371,12 +442,10 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
     if (!id_item || id_item->type != CMSGPACK_STRING) {
       cmsgpack_add_string_to_map(resp, "status", "error");
       cmsgpack_add_string_to_map(resp, "message", "missing id");
-      if (metadata_bytes)
-        free(metadata_bytes);
     } else if (events_item && events_item->type == CMSGPACK_ARRAY) {
       int event_count = cmsgpack_get_array_size(events_item);
       vub_seq_event_t *events = calloc(event_count, sizeof(vub_seq_event_t));
-      int success = 1;
+      int success = event_count > 0 && events != NULL;
       int e;
       for (e = 0; e < event_count; e++) {
         cmsgpack *ev_map = cmsgpack_get_array_item(events_item, e);
@@ -399,9 +468,11 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
                                       event_count);
         free(events);
 
-        if (ret == 0) {
+        if (ret >= 0) {
           cmsgpack_add_string_to_map(resp, "status", "ok");
-          cmsgpack_add_string_to_map(resp, "action", "inserted_sequence");
+          cmsgpack_add_string_to_map(resp, "action",
+                                     ret == 1 ? "updated_sequence"
+                                              : "inserted_sequence");
         } else {
           cmsgpack_add_string_to_map(resp, "status", "error");
           cmsgpack_add_string_to_map(resp, "message", "insert sequence failed");
@@ -410,7 +481,7 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
     } else if (segs_item && segs_item->type == CMSGPACK_ARRAY) {
       int seg_count = cmsgpack_get_array_size(segs_item);
       vub_segment_t *segs = calloc(seg_count, sizeof(vub_segment_t));
-      int success = 1;
+      int success = seg_count > 0 && segs != NULL;
       int s;
       for (s = 0; s < seg_count; s++) {
         cmsgpack *seg_map = cmsgpack_get_array_item(segs_item, s);
@@ -422,6 +493,10 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
         }
         int vec_size = client->sdb->dimension;
         segs[s].vector = malloc(vec_size * sizeof(float));
+        if (!segs[s].vector) {
+          success = 0;
+          break;
+        }
         cmsgpack *el = v_item->child;
         int i = 0;
         while (el && i < vec_size) {
@@ -554,6 +629,11 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
       } else {
         int vec_size = client->sdb->dimension;
         seg.vector = malloc(vec_size * sizeof(float));
+        if (!seg.vector) {
+          cmsgpack_add_string_to_map(resp, "status", "error");
+          cmsgpack_add_string_to_map(resp, "message", "out of memory");
+          goto append_done;
+        }
         cmsgpack *el = v_item->child;
         int i = 0;
         while (el && i < vec_size) {
@@ -606,6 +686,7 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
           cmsgpack_add_string_to_map(resp, "message", "append segment failed");
         }
       }
+    append_done:;
     }
   } else if (strcmp(cmd, "delete") == 0) {
     cmsgpack *id_item = cmsgpack_get_map_item(req, "id");
@@ -630,7 +711,7 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
     if (events_item && events_item->type == CMSGPACK_ARRAY) {
       int event_count = cmsgpack_get_array_size(events_item);
       vub_seq_event_t *events = calloc(event_count, sizeof(vub_seq_event_t));
-      int success = 1;
+      int success = event_count > 0 && events != NULL;
       int e;
       for (e = 0; e < event_count; e++) {
         cmsgpack *ev_map = cmsgpack_get_array_item(events_item, e);
@@ -649,11 +730,11 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
         cmsgpack_add_string_to_map(resp, "message", "invalid events array");
         free(events);
       } else {
-        int top_k = (top_k_item && top_k_item->type == CMSGPACK_INT)
-                        ? (int)top_k_item->valueint
-                        : 5;
-        if (top_k <= 0)
-          top_k = 5;
+        int top_k =
+            bounded_top_k((top_k_item && top_k_item->type == CMSGPACK_INT)
+                              ? top_k_item->valueint
+                              : 5,
+                          5);
         float time_bin_width =
             bin_width_item ? get_as_float(bin_width_item) : 0.05f;
         if (time_bin_width <= 0.0f)
@@ -704,7 +785,7 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
                 }
               }
               cmsgpack_add_item_to_array(results_arr, match);
-              free(results[i].id);
+              vub_query_result_free(&results[i]);
             }
             cmsgpack_add_item_to_map(resp, "results", results_arr);
           }
@@ -721,11 +802,11 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
         cmsgpack_add_string_to_map(resp, "status", "error");
         cmsgpack_add_string_to_map(resp, "message", "dimension mismatch");
       } else {
-        int top_k = (top_k_item && top_k_item->type == CMSGPACK_INT)
-                        ? (int)top_k_item->valueint
-                        : 5;
-        if (top_k <= 0)
-          top_k = 5;
+        int top_k =
+            bounded_top_k((top_k_item && top_k_item->type == CMSGPACK_INT)
+                              ? top_k_item->valueint
+                              : 5,
+                          5);
 
         float *vec = malloc(vec_size * sizeof(float));
         vub_query_result_t *results = calloc(top_k, sizeof(vub_query_result_t));
@@ -838,7 +919,7 @@ static void handle_msgpack_command(client_ctx_t *client, cmsgpack *req) {
                 }
               }
               cmsgpack_add_item_to_array(results_arr, match);
-              free(results[i].id);
+              vub_query_result_free(&results[i]);
             }
             cmsgpack_add_item_to_map(resp, "results", results_arr);
           }
@@ -978,9 +1059,26 @@ static void rw_callback(picoev_loop *loop, int fd, int events, void *cb_arg) {
       break;
     default:
       /* Expand input buffer if necessary */
+      if (bytes_read > MAX_REQUEST_BYTES - client->in.used) {
+        close_conn(loop, client);
+        return;
+      }
       while (client->in.used + bytes_read >= client->in.alloc) {
-        client->in.alloc *= 2;
-        client->in.buf = realloc(client->in.buf, client->in.alloc);
+        if (client->in.alloc >= MAX_REQUEST_BYTES) {
+          close_conn(loop, client);
+          return;
+        }
+        int new_alloc = client->in.alloc * 2;
+        if (new_alloc > MAX_REQUEST_BYTES) {
+          new_alloc = MAX_REQUEST_BYTES;
+        }
+        char *new_buf = realloc(client->in.buf, (size_t)new_alloc);
+        if (!new_buf) {
+          close_conn(loop, client);
+          return;
+        }
+        client->in.buf = new_buf;
+        client->in.alloc = new_alloc;
       }
       memcpy(client->in.buf + client->in.used, read_buf, bytes_read);
       client->in.used += bytes_read;
@@ -1022,8 +1120,9 @@ static void rw_callback(picoev_loop *loop, int fd, int events, void *cb_arg) {
             client->in.used -= line_len;
           } else {
             /* Incomplete line, check for buffer overflow */
-            if (client->in.used > 1000000) {
+            if (client->in.used >= MAX_REQUEST_BYTES) {
               close_conn(loop, client);
+              return;
             }
             break;
           }
@@ -1040,7 +1139,10 @@ static void accept_callback(picoev_loop *loop, int fd, int events,
   (void)events;
   int client_fd = accept(fd, NULL, NULL);
   if (client_fd != -1) {
-    setup_sock(client_fd);
+    if (setup_sock(client_fd) != 0) {
+      close(client_fd);
+      return;
+    }
 
     client_ctx_t *client = calloc(1, sizeof(client_ctx_t));
     if (!client) {
@@ -1078,7 +1180,7 @@ static void worker_wakeup_callback(picoev_loop *loop, int fd, int events,
     char buf[8];
     ssize_t r = read(fd, buf, sizeof(buf));
     (void)r;
-    worker->done = 1;
+    mark_worker_done(worker);
   }
 }
 
@@ -1095,12 +1197,12 @@ static void *worker_thread(void *arg) {
   picoev_add(worker->loop, worker->r_pipefd[0], PICOEV_READ, 0,
              worker_wakeup_callback, worker);
 
-  while (!worker->done && !server_done) {
+  while (!worker_is_done(worker) && !server_is_done()) {
     picoev_loop_once(worker->loop, 10);
   }
 
   printf("[Worker %d] Thread exiting loop (done=%d, server_done=%d)...\n",
-         worker->id, worker->done, server_done);
+         worker->id, worker_is_done(worker), server_is_done());
   fflush(stdout);
   picoev_destroy_loop(worker->loop);
   close(worker->r_pipefd[0]);
@@ -1119,7 +1221,7 @@ static void signal_callback(picoev_loop *loop, int fd, int events,
   if (s == sizeof(struct signalfd_siginfo)) {
     if (fdsi.ssi_signo == SIGINT || fdsi.ssi_signo == SIGTERM ||
         fdsi.ssi_signo == SIGQUIT) {
-      server_done = 1;
+      mark_server_done();
     }
   }
 }
@@ -1131,16 +1233,18 @@ static int load_server_config(void *user, const char *section, const char *name,
   server_config_t *config = (server_config_t *)user;
 
   if (strcmp(name, "dimension") == 0) {
-    config->dimension = atoi(value);
+    config->invalid |= !parse_config_int(value, &config->dimension);
   } else if (strcmp(name, "max-entries") == 0) {
-    config->max_entries = atoi(value);
+    config->invalid |= !parse_config_int(value, &config->max_entries);
   } else if (strcmp(name, "metric") == 0) {
     if (strcmp(value, "cosine") == 0) {
       config->metric = VUB_METRIC_COSINE;
     } else if (strcmp(value, "euclidean") == 0) {
       config->metric = VUB_METRIC_EUCLIDEAN;
-    } else {
+    } else if (strcmp(value, "dot_product") == 0) {
       config->metric = VUB_METRIC_DOT_PRODUCT;
+    } else {
+      config->invalid = 1;
     }
   } else if (strcmp(name, "storage-file") == 0) {
     if (config->storage_file)
@@ -1151,13 +1255,13 @@ static int load_server_config(void *user, const char *section, const char *name,
       free(config->bind_address);
     config->bind_address = strdup(value);
   } else if (strcmp(name, "port") == 0) {
-    config->port = atoi(value);
+    config->invalid |= !parse_config_int(value, &config->port);
   } else if (strcmp(name, "socket-file") == 0) {
     if (config->socket_file)
       free(config->socket_file);
     config->socket_file = strdup(value);
   } else if (strcmp(name, "thread-count") == 0) {
-    config->thread_count = atoi(value);
+    config->invalid |= !parse_config_int(value, &config->thread_count);
   }
   return 1;
 }
@@ -1166,21 +1270,36 @@ static int load_server_config(void *user, const char *section, const char *name,
 static int init_listen_socket(const char *bind_addr_str, int port,
                               int backlog) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
-  assert(fd != -1);
+  if (fd == -1) {
+    return -1;
+  }
 
   int flag = 1;
-  assert(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag)) == 0);
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag)) != 0) {
+    close(fd);
+    return -1;
+  }
 
   /* Enable SO_REUSEPORT so multiple threads can bind to the same port */
-  assert(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &flag, sizeof(flag)) == 0);
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &flag, sizeof(flag)) != 0) {
+    close(fd);
+    return -1;
+  }
 
   struct sockaddr_in addr = {0};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
-  inet_pton(AF_INET, bind_addr_str, &addr.sin_addr);
+  if (inet_pton(AF_INET, bind_addr_str, &addr.sin_addr) != 1) {
+    errno = EINVAL;
+    close(fd);
+    return -1;
+  }
 
-  assert(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-  assert(listen(fd, backlog) == 0);
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+      listen(fd, backlog) != 0) {
+    close(fd);
+    return -1;
+  }
 
   return fd;
 }
@@ -1205,6 +1324,17 @@ int main(int argc, char **argv) {
   if (ini_parse(config_path, load_server_config, &config) != 0) {
     fprintf(stderr, "warning: could not load config from %s, using defaults\n",
             config_path);
+  }
+
+  if (config.invalid || !config.storage_file || !config.bind_address ||
+      !config.socket_file || config.dimension <= 0 || config.max_entries <= 0 ||
+      config.port <= 0 || config.port > 65535 || config.thread_count <= 0 ||
+      config.thread_count > 256) {
+    fprintf(stderr, "error: invalid server configuration\n");
+    free(config.storage_file);
+    free(config.bind_address);
+    free(config.socket_file);
+    return 1;
   }
 
   printf("Starting Vector Database Server...\n");
@@ -1245,34 +1375,78 @@ int main(int argc, char **argv) {
 
   if (sigprocmask(SIG_BLOCK, &mask, NULL) == -1) {
     fprintf(stderr, "error: sigprocmask failed\n");
+    vub_destroy(sdb);
+    free(config.storage_file);
+    free(config.bind_address);
+    free(config.socket_file);
     return 1;
   }
   int sig_fd = signalfd(-1, &mask, 0);
-  assert(sig_fd != -1);
+  if (sig_fd == -1) {
+    fprintf(stderr, "error: signalfd failed: %s\n", strerror(errno));
+    vub_destroy(sdb);
+    free(config.storage_file);
+    free(config.bind_address);
+    free(config.socket_file);
+    return 1;
+  }
 
   picoev_init(MAX_FDS);
 
   /* Start worker threads */
   worker_ctx_t **workers = calloc(config.thread_count, sizeof(worker_ctx_t *));
+  if (!workers) {
+    fprintf(stderr, "error: worker allocation failed\n");
+    close(sig_fd);
+    vub_destroy(sdb);
+    free(config.storage_file);
+    free(config.bind_address);
+    free(config.socket_file);
+    return 1;
+  }
   int i;
   for (i = 0; i < config.thread_count; i++) {
     workers[i] = calloc(1, sizeof(worker_ctx_t));
+    if (!workers[i]) {
+      fprintf(stderr, "error: worker allocation failed\n");
+      goto worker_start_failed;
+    }
+    workers[i]->socket_fd = -1;
+    workers[i]->r_pipefd[0] = -1;
+    workers[i]->r_pipefd[1] = -1;
     workers[i]->id = i;
     workers[i]->sdb = sdb;
     /* Each worker binds to the same port using SO_REUSEPORT */
     workers[i]->socket_fd =
         init_listen_socket(config.bind_address, config.port, BACKLOG);
-    setup_sock(workers[i]->socket_fd);
+    if (workers[i]->socket_fd < 0 || setup_sock(workers[i]->socket_fd) != 0) {
+      fprintf(stderr, "error: could not listen on %s:%d: %s\n",
+              config.bind_address, config.port, strerror(errno));
+      goto worker_start_failed;
+    }
 
     if (pipe2(workers[i]->r_pipefd, O_NONBLOCK) != 0) {
       fprintf(stderr, "error: worker pipe creation failed\n");
-      return 1;
+      goto worker_start_failed;
     }
 
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-    pthread_create(&workers[i]->thread_id, &attr, worker_thread, workers[i]);
+    if (pthread_attr_init(&attr) != 0) {
+      fprintf(stderr, "error: worker thread attribute initialization failed\n");
+      goto worker_start_failed;
+    }
+    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE) != 0) {
+      pthread_attr_destroy(&attr);
+      fprintf(stderr, "error: worker thread attribute initialization failed\n");
+      goto worker_start_failed;
+    }
+    if (pthread_create(&workers[i]->thread_id, &attr, worker_thread,
+                       workers[i]) != 0) {
+      pthread_attr_destroy(&attr);
+      fprintf(stderr, "error: worker thread creation failed\n");
+      goto worker_start_failed;
+    }
+    pthread_attr_destroy(&attr);
     printf("Spawned worker %d (thread_id=%lu)\n", i,
            (unsigned long)workers[i]->thread_id);
     fflush(stdout);
@@ -1285,7 +1459,7 @@ int main(int argc, char **argv) {
   printf("Server is ready. Listening on %s:%d\n", config.bind_address,
          config.port);
 
-  while (!server_done) {
+  while (!server_is_done()) {
     picoev_loop_once(loop, 10);
   }
 
@@ -1326,4 +1500,31 @@ int main(int argc, char **argv) {
 
   printf("Server stopped.\n");
   return 0;
+
+worker_start_failed:
+  if (workers[i]) {
+    if (workers[i]->socket_fd >= 0)
+      close(workers[i]->socket_fd);
+    if (workers[i]->r_pipefd[0] >= 0)
+      close(workers[i]->r_pipefd[0]);
+    if (workers[i]->r_pipefd[1] >= 0)
+      close(workers[i]->r_pipefd[1]);
+    free(workers[i]);
+  }
+  while (i-- > 0) {
+    mark_worker_done(workers[i]);
+    (void)write(workers[i]->r_pipefd[1], "1", 1);
+    close(workers[i]->r_pipefd[1]);
+    pthread_join(workers[i]->thread_id, NULL);
+    close(workers[i]->socket_fd);
+    free(workers[i]);
+  }
+  free(workers);
+  picoev_deinit();
+  close(sig_fd);
+  vub_destroy(sdb);
+  free(config.storage_file);
+  free(config.bind_address);
+  free(config.socket_file);
+  return 1;
 }
