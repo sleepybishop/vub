@@ -48,6 +48,7 @@ typedef struct {
   uint64_t global_epoch;
   urcu_reader_t readers[URCU_MAX_THREADS];
   pthread_mutex_t registry_mutex;
+  void *published_state;
 
   /* Retired objects waiting for reclamation (Single-Writer Model) */
   urcu_retired_t *retired_queue;
@@ -57,6 +58,8 @@ typedef struct {
 
 /* Thread-local registration index */
 extern URCU_THREAD_LOCAL int urcu_thread_idx;
+extern URCU_THREAD_LOCAL urcu_t *urcu_thread_owner;
+extern URCU_THREAD_LOCAL void *urcu_reader_state;
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,10 +77,14 @@ int urcu_register_thread(urcu_t *rcu);
 /* Unregister the calling thread from RCU registry */
 void urcu_unregister_thread(urcu_t *rcu);
 
-/* Enter an RCU read-side critical section (lock-free) */
+/* Enter an RCU read-side critical section. No contended lock is acquired after
+ * the calling thread has registered its reader slot. */
 static inline void urcu_read_lock(urcu_t *rcu) {
   int idx = urcu_thread_idx;
-  if (idx < 0) {
+  if (idx < 0 || urcu_thread_owner != rcu) {
+    if (idx >= 0 && urcu_thread_owner) {
+      urcu_unregister_thread(urcu_thread_owner);
+    }
     idx = urcu_register_thread(rcu);
   }
   if (idx < 0) {
@@ -86,15 +93,29 @@ static inline void urcu_read_lock(urcu_t *rcu) {
   }
   uint64_t g_epoch = __atomic_load_n(&rcu->global_epoch, __ATOMIC_ACQUIRE);
   __atomic_store_n(&rcu->readers[idx].epoch, g_epoch, __ATOMIC_RELEASE);
-  __atomic_store_n(&rcu->readers[idx].active, true, __ATOMIC_RELEASE);
+  __atomic_store_n(&rcu->readers[idx].active, true, __ATOMIC_SEQ_CST);
+  /* Publication pointers are loaded after the active flag becomes visible. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  urcu_reader_state =
+      __atomic_load_n(&rcu->published_state, __ATOMIC_SEQ_CST);
 }
 
-/* Exit an RCU read-side critical section (lock-free) */
+/* Exit an RCU read-side critical section. */
 static inline void urcu_read_unlock(urcu_t *rcu) {
+  urcu_t *owner = urcu_thread_owner ? urcu_thread_owner : rcu;
   int idx = urcu_thread_idx;
   if (idx >= 0) {
-    __atomic_store_n(&rcu->readers[idx].active, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&owner->readers[idx].active, false, __ATOMIC_SEQ_CST);
   }
+  urcu_reader_state = NULL;
+}
+
+static inline void *urcu_current_state(const urcu_t *rcu) {
+  return urcu_thread_owner == rcu ? urcu_reader_state : NULL;
+}
+
+static inline void *urcu_publish_state(urcu_t *rcu, void *state) {
+  return __atomic_exchange_n(&rcu->published_state, state, __ATOMIC_SEQ_CST);
 }
 
 /* Defer reclamation of a memory pointer until all current readers exit */
@@ -115,6 +136,8 @@ void urcu_synchronize(urcu_t *rcu);
 #ifdef URCU_IMPLEMENTATION
 
 URCU_THREAD_LOCAL int urcu_thread_idx = -1;
+URCU_THREAD_LOCAL urcu_t *urcu_thread_owner = NULL;
+URCU_THREAD_LOCAL void *urcu_reader_state = NULL;
 
 void urcu_init(urcu_t *rcu, int initial_capacity) {
   rcu->global_epoch = 1;
@@ -123,6 +146,7 @@ void urcu_init(urcu_t *rcu, int initial_capacity) {
     rcu->readers[i].active = false;
   }
   pthread_mutex_init(&rcu->registry_mutex, NULL);
+  rcu->published_state = NULL;
   rcu->retired_count = 0;
   rcu->retired_capacity = initial_capacity;
   if (initial_capacity > 0) {
@@ -151,28 +175,35 @@ int urcu_register_thread(urcu_t *rcu) {
   pthread_mutex_lock(&rcu->registry_mutex);
   int idx = -1;
   for (int i = 0; i < URCU_MAX_THREADS; i++) {
-    bool active = __atomic_load_n(&rcu->readers[i].active, __ATOMIC_ACQUIRE);
-    if (!active && rcu->readers[i].epoch == 0) {
+    bool active = __atomic_load_n(&rcu->readers[i].active, __ATOMIC_SEQ_CST);
+    uint64_t epoch =
+        __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
+    if (!active && epoch == 0) {
       idx = i;
       break;
     }
   }
   if (idx != -1) {
-    rcu->readers[idx].epoch = 1; /* Allocate slot */
-    __atomic_store_n(&rcu->readers[idx].active, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&rcu->readers[idx].epoch, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&rcu->readers[idx].active, false, __ATOMIC_SEQ_CST);
     urcu_thread_idx = idx;
+    urcu_thread_owner = rcu;
   }
   pthread_mutex_unlock(&rcu->registry_mutex);
   return idx;
 }
 
 void urcu_unregister_thread(urcu_t *rcu) {
+  if (urcu_thread_owner != rcu) {
+    return;
+  }
   int idx = urcu_thread_idx;
   if (idx >= 0) {
     pthread_mutex_lock(&rcu->registry_mutex);
-    __atomic_store_n(&rcu->readers[idx].active, false, __ATOMIC_RELEASE);
-    rcu->readers[idx].epoch = 0; /* Free slot */
+    __atomic_store_n(&rcu->readers[idx].active, false, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&rcu->readers[idx].epoch, 0, __ATOMIC_RELEASE);
     urcu_thread_idx = -1;
+    urcu_thread_owner = NULL;
     pthread_mutex_unlock(&rcu->registry_mutex);
   }
 }
@@ -188,11 +219,9 @@ void urcu_retire(urcu_t *rcu, void *ptr, void (*free_fn)(void *)) {
     urcu_retired_t *new_queue = (urcu_retired_t *)realloc(
         rcu->retired_queue, new_cap * sizeof(urcu_retired_t));
     if (!new_queue) {
-      if (free_fn) {
-        free_fn(ptr);
-      } else {
-        free(ptr);
-      }
+      /* Reclaiming immediately would violate the RCU grace period and can
+       * cause a reader use-after-free. Preserve safety under memory pressure;
+       * the retired object is intentionally leaked if it cannot be queued. */
       return;
     }
     rcu->retired_queue = new_queue;
@@ -210,8 +239,11 @@ void urcu_gc(urcu_t *rcu) {
   uint64_t oldest_active = global_epoch;
 
   for (int i = 0; i < URCU_MAX_THREADS; i++) {
-    if (rcu->readers[i].epoch != 0) {
-      bool active = __atomic_load_n(&rcu->readers[i].active, __ATOMIC_ACQUIRE);
+    uint64_t registered_epoch =
+        __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
+    if (registered_epoch != 0) {
+      bool active = __atomic_load_n(&rcu->readers[i].active,
+                                    __ATOMIC_SEQ_CST);
       if (active) {
         uint64_t r_epoch =
             __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
@@ -243,9 +275,11 @@ void urcu_synchronize(urcu_t *rcu) {
   while (1) {
     bool pending_readers = false;
     for (int i = 0; i < URCU_MAX_THREADS; i++) {
-      if (rcu->readers[i].epoch != 0) {
+      uint64_t registered_epoch =
+          __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);
+      if (registered_epoch != 0) {
         bool active =
-            __atomic_load_n(&rcu->readers[i].active, __ATOMIC_ACQUIRE);
+            __atomic_load_n(&rcu->readers[i].active, __ATOMIC_SEQ_CST);
         if (active) {
           uint64_t r_epoch =
               __atomic_load_n(&rcu->readers[i].epoch, __ATOMIC_ACQUIRE);

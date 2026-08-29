@@ -89,7 +89,8 @@ typedef struct vub_entry {
   vub_seq_event_t *events;
 
   /* User-Defined Metadata payload */
-  uint8_t *metadata;
+  uint8_t
+      *metadata; /* Owned by the result; release with vub_query_result_free. */
   int metadata_size;
 
   RB_ENTRY(vub_entry) link; /* Tree link for fast lookup by ID */
@@ -137,6 +138,8 @@ typedef struct {
   vub_tree_arena_t hash_arena;
 } vub_indices_t;
 
+struct vub_read_view;
+
 /* Database Context */
 typedef struct {
   int dimension;
@@ -151,6 +154,7 @@ typedef struct {
 
   urcu_t rcu;
   pthread_mutex_t writer_mutex;
+  struct vub_read_view *read_view; /* Atomically published immutable state. */
 
   float **projection_vectors;
 
@@ -191,8 +195,13 @@ typedef struct {
   int metadata_size;
 } vub_query_result_t;
 
+void vub_query_result_free(vub_query_result_t *result);
+void vub_query_results_free(vub_query_result_t *results, int count);
+
 /* Core functions */
 vub_ctx_t *vub_init(const vub_config_t *config);
+int vub_count(vub_ctx_t *ctx);
+vub_metric_t vub_metric(vub_ctx_t *ctx);
 int vub_insert_segments(vub_ctx_t *ctx, const char *id,
                         const vub_segment_t *segments, int segment_count,
                         const uint8_t *metadata, int metadata_size);
