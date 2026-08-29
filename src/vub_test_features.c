@@ -78,7 +78,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q1_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 3 - query 1 returned no matches: %d\n", q1_ret);
@@ -99,7 +99,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q2_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 4 - query 2 returned no matches: %d\n", q2_ret);
@@ -136,7 +136,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q3_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 6 - query 3 returned no matches: %d\n", q3_ret);
@@ -155,7 +155,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q4_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 7 - query 4 returned no matches: %d\n", q4_ret);
@@ -175,7 +175,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q5_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 8 - query_recent returned no matches: %d\n", q5_ret);
@@ -196,7 +196,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q6_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 9 - query_sliced_lsh returned no matches: %d\n", q6_ret);
@@ -217,7 +217,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q7_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 10 - query_pooled_coarse returned no matches: %d\n", q7_ret);
@@ -236,7 +236,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q8_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 11 - query_hnsw returned no matches: %d\n", q8_ret);
@@ -255,7 +255,7 @@ int main() {
     }
     int i;
     for (i = 0; i < q9_ret; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   } else {
     printf("not ok 12 - query_sq8 returned no matches: %d\n", q9_ret);
@@ -339,7 +339,7 @@ int main() {
       }
       int i;
       for (i = 0; i < q10_ret; i++) {
-        free(hybrid_res[i].id);
+        vub_query_result_free(&hybrid_res[i]);
       }
     } else {
       printf("not ok 16 - vub_query_hybrid_rrf returned no matches: %d\n",
@@ -381,7 +381,7 @@ int main() {
     }
   }
 
-  /* Test 18: Verify vub_query_range using interval tree segment index */
+  /* Test 18: Verify overlap-constrained range queries */
   {
     float q_vec[128];
     int i;
@@ -393,13 +393,13 @@ int main() {
     int count = vub_query_range(ctx, q_vec, 0.0f, 10.0f, NULL, 5, results);
     if (count > 0 && results[0].id &&
         strcmp(results[0].id, "doc_ported") == 0) {
-      printf("ok 18 - vub_query_range returns matching segment from interval "
-             "tree\n");
+      printf("ok 18 - vub_query_range returns the matching overlapping "
+             "segment\n");
     } else {
       printf("not ok 18 - vub_query_range failed: count=%d\n", count);
     }
     for (i = 0; i < count; i++) {
-      free(results[i].id);
+      vub_query_result_free(&results[i]);
     }
   }
 
@@ -563,7 +563,7 @@ int main() {
 
       int k;
       for (k = 0; k < match_count2; k++) {
-        free(results[k].id);
+        vub_query_result_free(&results[k]);
       }
 
       vub_destroy(hk_ctx);

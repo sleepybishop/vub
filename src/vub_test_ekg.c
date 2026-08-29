@@ -104,7 +104,7 @@ int main() {
              results[0].start_time, shift_offset);
     }
 
-    free(results[0].id);
+    vub_query_result_free(&results[0]);
   } else {
     printf("not ok 3 - query returned no matches: %d\n", q_ret);
     printf("not ok 4 - skipped\n");

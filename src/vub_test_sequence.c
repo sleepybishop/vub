@@ -63,7 +63,7 @@ int main() {
       printf("not ok 5 - start_time is %f\n", results[0].start_time);
     }
 
-    free(results[0].id);
+    vub_query_result_free(&results[0]);
   } else {
     printf("not ok 3 - query returned no matches: %d\n", q_ret);
     printf("not ok 4 - skipped\n");
