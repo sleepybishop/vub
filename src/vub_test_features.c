@@ -8,10 +8,8 @@
 int main(void) {
   printf("1..19\n");
 
-  vub_config_t config = {.dimension = 128,
-                         .max_entries = 1000,
-                         .metric = VUB_METRIC_COSINE,
-                         .storage_file = NULL};
+  vub_config_t config = {
+      .dimension = 128, .max_entries = 1000, .metric = VUB_METRIC_COSINE};
 
   vub_ctx_t *ctx = vub_init(&config);
   if (!ctx) {
@@ -359,7 +357,6 @@ int main(void) {
     vub_config_t hk_cfg = {.dimension = 128,
                            .max_entries = 10,
                            .metric = VUB_METRIC_COSINE,
-                           .storage_file = NULL,
                            .max_hash_frequency = 3};
     vub_ctx_t *hk_ctx = vub_init(&hk_cfg);
     if (hk_ctx) {

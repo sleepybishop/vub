@@ -13,7 +13,6 @@ ENGINE_OBJS = \
 
 TARGETS = \
     $(LIBVUB) \
-    src/vub_bench \
     src/vub_bench_matrix \
     src/vub_test_sequence \
     src/vub_test_features \
@@ -32,9 +31,6 @@ $(LIBVUB): $(ENGINE_OBJS)
 
 deps/vex/libvex.a:
 	$(MAKE) -C deps/vex
-
-src/vub_bench: src/vub_bench.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 src/vub_bench_matrix: src/vub_bench_matrix.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
@@ -58,7 +54,7 @@ src/vub_test_search: src/vub_test_search.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 indent:
-	clang-format -i src/*.c src/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h 2>/dev/null || true
+	clang-format -i src/*.c src/*.h deps/vex/*.c deps/vex/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h deps/vex/*.c deps/vex/*.h 2>/dev/null || true
 
 clean:
 	rm -f src/*.o src/*.d $(TARGETS)

@@ -535,7 +535,6 @@ int main(int argc, char **argv) {
   vub_config_t config = {.dimension = dimension,
                          .max_entries = entries + writes + 16,
                          .metric = VUB_METRIC_COSINE,
-                         .storage_file = "vub_matrix_data.bin",
                          .hnsw_m = hnsw_m,
                          .hnsw_ef_construction = hnsw_ef_construction,
                          .hnsw_ef_search = hnsw_ef_search,

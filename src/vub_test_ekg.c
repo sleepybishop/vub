@@ -20,10 +20,8 @@
 int main() {
   printf("1..5\n");
 
-  vub_config_t config = {.dimension = 128,
-                         .max_entries = 1000,
-                         .metric = VUB_METRIC_COSINE,
-                         .storage_file = NULL};
+  vub_config_t config = {
+      .dimension = 128, .max_entries = 1000, .metric = VUB_METRIC_COSINE};
 
   vub_ctx_t *ctx = vub_init(&config);
   if (!ctx) {

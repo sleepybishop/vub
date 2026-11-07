@@ -34,14 +34,20 @@ typedef struct vub_inv_snapshot {
   int posting_count;
 } vub_inv_snapshot_t;
 
+typedef struct {
+  const vub_entry_t *entry;
+  int entry_idx;
+  int segment_idx;
+  int level;
+  size_t layer_offset;
+} vub_graph_node_t;
+
 typedef struct vub_hnsw_index {
   vub_graph_node_t *nodes;
   int node_count;
-  int node_capacity;
   uint16_t *neighbor_counts;
   int *neighbors;
   float *build_neighbor_scores;
-  size_t layer_slots;
   int entry_point;
   int max_level;
   vub_tag_posting_t *tag_postings;
@@ -358,12 +364,6 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   ctx->hnsw_delta_limit =
       config->hnsw_delta_limit > 0 ? config->hnsw_delta_limit : 4096;
 
-  if (config->storage_file) {
-    ctx->storage_file = strdup(config->storage_file);
-  } else {
-    ctx->storage_file = NULL;
-  }
-
   ctx->entries = calloc((size_t)config->max_entries, sizeof(vub_entry_t *));
   ctx->id_table =
       vub_id_table_create(config->max_entries, &ctx->id_table_capacity);
@@ -377,7 +377,6 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
     free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
-    free(ctx->storage_file);
     free(ctx);
     return NULL;
   }
@@ -389,7 +388,6 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
     free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
-    free(ctx->storage_file);
     free(ctx);
     return NULL;
   }
@@ -402,7 +400,6 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
     free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
-    free(ctx->storage_file);
     free(ctx);
     return NULL;
   }
@@ -422,7 +419,6 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       free(ctx->hnsw_delta_entries);
       free(ctx->id_table);
       free(ctx->entries);
-      free(ctx->storage_file);
       free(ctx);
       return NULL;
     }
@@ -458,7 +454,6 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
     free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
-    free(ctx->storage_file);
     free(ctx);
     return NULL;
   }
@@ -1638,7 +1633,6 @@ void vub_destroy(vub_ctx_t *ctx) {
   free(ctx->hnsw_delta_entries);
   free(ctx->id_table);
   free(ctx->entries);
-  free(ctx->storage_file);
   vub_arena_destroy(ctx->arena);
 
   vub_scratchpad_thread_cleanup();
@@ -1735,13 +1729,8 @@ static int compare_bin_matches_desc(const void *a, const void *b) {
   return ma->entry_idx - mb->entry_idx;
 }
 
-static uint64_t match_bin_hash(int entry_idx, int time_bin) {
-  uint64_t key = ((uint64_t)(uint32_t)entry_idx << 32) | (uint32_t)time_bin;
-  key ^= key >> 33;
-  key *= 0xff51afd7ed558ccdULL;
-  key ^= key >> 33;
-  key *= 0xc4ceb9fe1a85ec53ULL;
-  return key ^ (key >> 33);
+static uint32_t match_bin_hash(int entry_idx, int time_bin) {
+  return murmur3_32_int((uint32_t)entry_idx, (uint32_t)time_bin);
 }
 
 static void match_table_init_slots(local_bin_match_t *table, int capacity) {
@@ -1772,9 +1761,9 @@ static int match_table_insert(local_bin_match_t **table_ptr, int *capacity_ptr,
       if ((*table_ptr)[i].entry_idx < 0) {
         continue;
       }
-      size_t slot = (size_t)(match_bin_hash((*table_ptr)[i].entry_idx,
-                                            (*table_ptr)[i].time_bin) &
-                             (uint64_t)(new_capacity - 1));
+      size_t slot = (size_t)match_bin_hash((*table_ptr)[i].entry_idx,
+                                           (*table_ptr)[i].time_bin) &
+                    (size_t)(new_capacity - 1);
       while (new_table[slot].entry_idx >= 0) {
         slot = (slot + 1) & (size_t)(new_capacity - 1);
       }
@@ -1787,7 +1776,7 @@ static int match_table_insert(local_bin_match_t **table_ptr, int *capacity_ptr,
   }
 
   size_t slot =
-      (size_t)(match_bin_hash(entry_idx, time_bin) & (uint64_t)(capacity - 1));
+      (size_t)match_bin_hash(entry_idx, time_bin) & (size_t)(capacity - 1);
   while ((*table_ptr)[slot].entry_idx >= 0) {
     if ((*table_ptr)[slot].entry_idx == entry_idx &&
         (*table_ptr)[slot].time_bin == time_bin) {
@@ -2087,20 +2076,12 @@ static float vub_hnsw_node_score(vub_hnsw_graph_t *graph,
                                 vub_hnsw_node_norm(graph, node));
 }
 
-static uint32_t vub_hnsw_mix32(uint32_t value) {
-  value ^= value >> 16;
-  value *= 0x7feb352dU;
-  value ^= value >> 15;
-  value *= 0x846ca68bU;
-  return value ^ (value >> 16);
-}
-
 static int vub_hnsw_level(int node, int m) {
-  uint32_t random = vub_hnsw_mix32((uint32_t)node + 0x9e3779b9U);
+  uint32_t random = murmur3_32_int((uint32_t)node, 0x9e3779b9U);
   int level = 0;
   while (level < VUB_HNSW_MAX_LEVEL && random % (uint32_t)m == 0) {
     level++;
-    random = vub_hnsw_mix32(random + (uint32_t)level);
+    random = murmur3_32_int(random, (uint32_t)level);
   }
   return level;
 }
@@ -2186,7 +2167,7 @@ static void vub_hnsw_workspace_reset(vub_hnsw_workspace_t *workspace) {
 
 static int vub_hnsw_mark_visited(vub_hnsw_workspace_t *workspace, int node) {
   size_t mask = workspace->visited_capacity - 1;
-  size_t slot = (size_t)vub_hnsw_mix32((uint32_t)node) & mask;
+  size_t slot = (size_t)murmur3_32_int((uint32_t)node, 0) & mask;
   size_t probes;
   for (probes = 0; probes < workspace->visited_capacity; probes++) {
     if (workspace->visited_stamps[slot] != workspace->generation) {
@@ -2713,7 +2694,6 @@ static int vub_rebuild_hnsw(vub_ctx_t *ctx) {
   }
   index->entry_point = -1;
   index->max_level = -1;
-  index->node_capacity = (int)total_nodes;
   if (total_nodes > SIZE_MAX / sizeof(*index->nodes) ||
       total_nodes > SIZE_MAX / sizeof(*index->tag_postings) ||
       total_layer_slots > SIZE_MAX / sizeof(*index->neighbor_counts) ||
@@ -2779,7 +2759,6 @@ static int vub_rebuild_hnsw(vub_ctx_t *ctx) {
     vub_hnsw_workspace_destroy(&workspace);
   }
   index->node_count = graph.node_count;
-  index->layer_slots = layer_slots;
   index->tag_posting_count = tag_posting_count;
   if (tag_posting_count > 1) {
     qsort(index->tag_postings, (size_t)tag_posting_count,

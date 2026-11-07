@@ -20,7 +20,6 @@ typedef struct {
   int dimension;
   int max_entries;
   vub_metric_t metric;
-  char *storage_file;
   int max_hash_frequency;   /* threshold for heavykeeper noise pruning */
   int hnsw_m;               /* connections per HNSW layer; 0 selects 16 */
   int hnsw_ef_construction; /* build beam width; 0 selects 100 */
@@ -74,15 +73,6 @@ typedef struct vub_entry {
   int in_hnsw;
 } vub_entry_t;
 
-/* HNSW node metadata */
-typedef struct {
-  const vub_entry_t *entry;
-  int entry_idx;
-  int segment_idx;
-  int level;
-  size_t layer_offset;
-} vub_graph_node_t;
-
 struct vub_hnsw_index;
 struct vub_inv_snapshot;
 struct vub_id_slot;
@@ -94,7 +84,6 @@ typedef struct {
   int current_count;
   int published_count;
   vub_metric_t metric;
-  char *storage_file;
   vub_entry_t **entries;
   vub_arena_t *arena;
 
