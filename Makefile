@@ -2,7 +2,7 @@
 
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -g -O2 -MMD -MP -D_GNU_SOURCE -DPICOEV=1
-CFLAGS += -I./deps/picoev -I./deps/inih -I./deps/bsd -I./deps/cmsgpack -I./deps/vex -isystem ./deps/augments/src
+CFLAGS += -I./deps/picoev -I./deps/inih -I./deps/bsd -I./deps/cmsgpack -I./deps/vex
 
 LDFLAGS = -lm -lpthread
 
@@ -14,20 +14,11 @@ DEPS_OBJS = \
 ENGINE_OBJS = \
     src/vub_math.o \
     src/vub_engine.o \
-    src/vub_arena.o \
-    deps/augments/src/interval_tree.o \
-    deps/augments/src/range_sum.o \
-    deps/augments/src/range_min.o \
-    deps/augments/src/lcp_tree.o \
-    deps/augments/src/max_subarray.o \
-    deps/augments/src/hash_tree.o
+    src/vub_arena.o
 
 TARGETS = src/vub_server src/vub_tool src/vub_bench src/vub_bench_matrix src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency src/vub_test_search
 
 all: $(TARGETS)
-
-deps/augments/src/%.o: deps/augments/src/%.c
-	$(CC) $(filter-out -Wall -Wextra, $(CFLAGS)) -w -c $< -o $@
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -70,8 +61,8 @@ indent:
 
 clean:
 	rm -f src/*.o src/vub_server src/vub_tool src/vub_bench src/vub_bench_matrix src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency src/vub_test_search
-	rm -f src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d deps/augments/src/*.d
-	rm -f deps/picoev/*.o deps/inih/*.o deps/cmsgpack/*.o deps/augments/src/*.o
+	rm -f src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d
+	rm -f deps/picoev/*.o deps/inih/*.o deps/cmsgpack/*.o
 	$(MAKE) -C deps/vex clean
 
 check: all
@@ -85,4 +76,4 @@ bench-1m: src/vub_bench_matrix
 
 .PHONY: all clean check indent bench-100k bench-1m
 
--include $(wildcard src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d deps/augments/src/*.d)
+-include $(wildcard src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d)

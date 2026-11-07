@@ -9,23 +9,21 @@
 
 #define STRING_LEN 160
 
-// Removed MurmurHash3, using fnv1a_32 from vub_math.h
-
-// Heap item definition
+/* heap item definition */
 typedef struct {
   uint32_t fingerprint;
   char item[STRING_LEN];
   uint32_t count;
 } heap_item_t;
 
-// Min-heap tracking top K
+/* min-heap tracking top K */
 typedef struct {
   uint32_t K;
   uint32_t size;
   heap_item_t *items;
 } min_heap_t;
 
-// Swap helper
+/* swap helper */
 static inline void swap_items(heap_item_t *a, heap_item_t *b) {
   heap_item_t temp = *a;
   *a = *b;
@@ -104,7 +102,7 @@ static inline void heap_push(min_heap_t *heap, heap_item_t item) {
 static inline int heap_update(min_heap_t *heap, const char *item,
                               uint32_t fingerprint, uint32_t count) {
   if (count < heap_min(heap) && heap_full(heap)) {
-    return 0; // Not in top K
+    return 0; /* not in top K */
   }
 
   int idx = heap_find(heap, item);
@@ -124,7 +122,7 @@ static inline int heap_update(min_heap_t *heap, const char *item,
     return 1;
   }
 
-  // Replace root min
+  /* replace root min */
   heap->items[0].fingerprint = fingerprint;
   strncpy(heap->items[0].item, item, sizeof(heap->items[0].item) - 1);
   heap->items[0].item[sizeof(heap->items[0].item) - 1] = '\0';
@@ -148,7 +146,7 @@ static inline void heap_reinit(min_heap_t *heap) {
   }
 }
 
-// Single HeavyKeeper bucket with history
+/* single heavykeeper bucket with history */
 typedef struct {
   uint32_t fingerprint;
   uint32_t *counts;
@@ -156,7 +154,7 @@ typedef struct {
   uint32_t counts_sum;
 } bucket_t;
 
-// Sliding sketch definition
+/* sliding sketch definition */
 typedef struct {
   uint32_t K;
   uint32_t width;
@@ -171,7 +169,7 @@ typedef struct {
   uint32_t rng_state[4];
 } shk_t;
 
-// splitmix64 generator
+/* splitmix64 generator */
 static inline uint64_t splitmix64(uint64_t *state) {
   uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -179,7 +177,7 @@ static inline uint64_t splitmix64(uint64_t *state) {
   return z ^ (z >> 31);
 }
 
-// Initialize seed
+/* initialize seed */
 static inline void shk_seed(shk_t *sketch, uint64_t seed) {
   uint64_t sm_state = seed;
   sketch->rng_state[0] = (uint32_t)splitmix64(&sm_state);
@@ -193,12 +191,12 @@ static inline void shk_seed(shk_t *sketch, uint64_t seed) {
   }
 }
 
-// rotl helper
+/* rotl helper */
 static inline uint32_t rotl(const uint32_t x, int k) {
   return (x << k) | (x >> (32 - k));
 }
 
-// xoshiro128** next float in [0, 1)
+/* xoshiro128** next float in [0, 1) */
 static inline float xoshiro128_next_float(uint32_t s[4]) {
   const uint32_t result = rotl(s[1] * 5, 7) * 9;
   const uint32_t t = s[1] << 9;
@@ -214,7 +212,7 @@ static inline float xoshiro128_next_float(uint32_t s[4]) {
   return (float)result / 4294967296.0f;
 }
 
-// Bucket helpers
+/* bucket helpers */
 static inline void bucket_tick(bucket_t *b, uint32_t history_len) {
   if (b->counts_sum == 0)
     return;
@@ -256,7 +254,7 @@ static inline int find_nonzero_minimum_count(bucket_t *b,
   return (int)counts_min_idx;
 }
 
-// Create new sliding top-k sketch
+/* create new sliding top-k sketch */
 static inline shk_t *shk_new(uint32_t k, uint32_t window_size, uint32_t width,
                              uint32_t depth, float decay,
                              uint32_t bucket_history_length) {
@@ -275,7 +273,7 @@ static inline shk_t *shk_new(uint32_t k, uint32_t window_size, uint32_t width,
   sketch->bucket_history_length = bucket_history_length;
   sketch->decay = decay;
 
-  shk_seed(sketch, 42); // Default stable seed
+  shk_seed(sketch, 42); /* default stable seed */
 
   sketch->next_bucket_to_expire_index = 0;
 
@@ -364,7 +362,7 @@ static inline void shk_ticks(shk_t *sketch, uint32_t n) {
   recount_heap_items(sketch);
 }
 
-// Add an item to the sketch
+/* add an item to the sketch */
 static inline int shk_add(shk_t *sketch, const char *item, uint32_t increment) {
   uint32_t max_sum = 0;
   uint32_t fingerprint = fnv1a_32(item, strlen(item), 4848280);
@@ -391,7 +389,7 @@ static inline int shk_add(shk_t *sketch, const char *item, uint32_t increment) {
       if (count > max_sum)
         max_sum = count;
     } else {
-      // Collision decay
+      /* collision decay */
       for (uint32_t inc_rem = increment; inc_rem > 0; inc_rem--) {
         float decay = powf(sketch->decay, (float)count);
 
@@ -418,7 +416,7 @@ static inline int shk_add(shk_t *sketch, const char *item, uint32_t increment) {
   return heap_update(&sketch->heap, item, fingerprint, max_sum);
 }
 
-// Clean up memory
+/* clean up memory */
 static inline void shk_free(shk_t *sketch) {
   if (!sketch)
     return;

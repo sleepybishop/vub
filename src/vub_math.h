@@ -30,13 +30,16 @@ static inline uint32_t fnv1a_32_int(uint32_t item, uint32_t seed) {
   return h;
 }
 
-/* Initialize the math library (auto-detects SIMD capabilities) */
+/* initialize the math library (auto-detects SIMD capabilities) */
 void vub_math_init(void);
 
-/* Mathematical operations */
+/* mathematical operations */
 float vub_compute_dot_product(const float *a, const float *b, int dim);
 float vub_compute_euclidean_distance(const float *a, const float *b, int dim);
 float vub_compute_cosine_similarity(const float *a, const float *b, int dim);
+float vub_compute_sq8_dot_product(const float *a, const uint8_t *q, int dim);
+float vub_compute_sq8_euclidean_distance(const float *a, const uint8_t *q,
+                                         int dim);
 
 #ifdef __cplusplus
 }

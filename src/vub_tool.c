@@ -233,8 +233,6 @@ int main(int argc, char **argv) {
         "  shutdown              Shutdown database server (text protocol)\n");
     fprintf(stderr,
             "  delete <id>           Delete an entry by ID (text protocol)\n");
-    fprintf(stderr, "  analyze_scoring_range <low> <high> Analyze segment "
-                    "scores in a range (text protocol)\n");
     fprintf(stderr, "  insert <id> <text|file> Insert text or parse text "
                     "file (MsgPack protocol)\n");
     fprintf(stderr, "  query <text|file> [top_k] Query documents by similarity "
@@ -268,32 +266,6 @@ int main(int argc, char **argv) {
     char temp_cmd[256];
     snprintf(temp_cmd, sizeof(temp_cmd), "delete %s", argv[2]);
     send_text_cmd(fd, temp_cmd);
-  } else if (strcmp(cmd, "analyze_scoring_range") == 0) {
-    if (argc < 4) {
-      fprintf(stderr,
-              "error: analyze_scoring_range requires low_idx and high_idx\n");
-      close(fd);
-      return 1;
-    }
-    char temp_cmd[256];
-    snprintf(temp_cmd, sizeof(temp_cmd), "analyze_scoring_range %s %s", argv[2],
-             argv[3]);
-    send_text_cmd(fd, temp_cmd);
-  } else if (strcmp(cmd, "get_tags_common_prefix") == 0) {
-    send_text_cmd(fd, "get_tags_common_prefix");
-  } else if (strcmp(cmd, "query_max_subarray") == 0) {
-    if (argc < 4) {
-      fprintf(stderr,
-              "error: query_max_subarray requires low_idx and high_idx\n");
-      close(fd);
-      return 1;
-    }
-    char temp_cmd[256];
-    snprintf(temp_cmd, sizeof(temp_cmd), "query_max_subarray %s %s", argv[2],
-             argv[3]);
-    send_text_cmd(fd, temp_cmd);
-  } else if (strcmp(cmd, "get_tags_sequence_hash") == 0) {
-    send_text_cmd(fd, "get_tags_sequence_hash");
   } else if (strcmp(cmd, "get_popular_tags") == 0) {
     char temp_cmd[256];
     if (argc >= 3) {

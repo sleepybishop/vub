@@ -11,7 +11,7 @@
 #include <arm_neon.h>
 #endif
 
-/* Reference implementations */
+/* reference implementations */
 static float compute_dot_product_ref(const float *a, const float *b, int dim) {
   float dot = 0.0f;
   int i;
@@ -43,7 +43,32 @@ static float compute_cosine_similarity_ref(const float *a, const float *b,
   return dot / (norm_a * norm_b);
 }
 
-/* AVX2 implementations */
+static float compute_sq8_dot_product_ref(const float *a, const uint8_t *q,
+                                         int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  float dot = 0.0f;
+  int i;
+  for (i = 0; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    dot += a[i] * deq;
+  }
+  return dot;
+}
+
+static float compute_sq8_euclidean_distance_ref(const float *a,
+                                                const uint8_t *q, int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  float sum = 0.0f;
+  int i;
+  for (i = 0; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    float diff = a[i] - deq;
+    sum += diff * diff;
+  }
+  return sqrtf(sum);
+}
+
+/* AVX2 and AVX-512 implementations */
 #if defined(VUB_ARCH_X86)
 __attribute__((target("avx2,fma"))) static float
 compute_dot_product_avx2(const float *a, const float *b, int dim) {
@@ -120,6 +145,60 @@ compute_cosine_similarity_avx2(const float *a, const float *b, int dim) {
   return dot / (norm_a * norm_b);
 }
 
+__attribute__((target("avx2,fma"))) static float
+compute_sq8_dot_product_avx2(const float *a, const uint8_t *q, int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  __m256 vscale = _mm256_set1_ps(inv_scale);
+  __m256 vbias = _mm256_set1_ps(-1.0f);
+  __m256 sum = _mm256_setzero_ps();
+  int i = 0;
+  for (; i <= dim - 8; i += 8) {
+    __m256 va = _mm256_loadu_ps(&a[i]);
+    __m128i vq8 = _mm_loadl_epi64((const __m128i *)&q[i]);
+    __m256i vq32 = _mm256_cvtepu8_epi32(vq8);
+    __m256 vqf = _mm256_cvtepi32_ps(vq32);
+    __m256 vdeq = _mm256_fmadd_ps(vqf, vscale, vbias);
+    sum = _mm256_fmadd_ps(va, vdeq, sum);
+  }
+  float res[8];
+  _mm256_storeu_ps(res, sum);
+  float dot =
+      res[0] + res[1] + res[2] + res[3] + res[4] + res[5] + res[6] + res[7];
+  for (; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    dot += a[i] * deq;
+  }
+  return dot;
+}
+
+__attribute__((target("avx2,fma"))) static float
+compute_sq8_euclidean_distance_avx2(const float *a, const uint8_t *q, int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  __m256 vscale = _mm256_set1_ps(inv_scale);
+  __m256 vbias = _mm256_set1_ps(-1.0f);
+  __m256 sum = _mm256_setzero_ps();
+  int i = 0;
+  for (; i <= dim - 8; i += 8) {
+    __m256 va = _mm256_loadu_ps(&a[i]);
+    __m128i vq8 = _mm_loadl_epi64((const __m128i *)&q[i]);
+    __m256i vq32 = _mm256_cvtepu8_epi32(vq8);
+    __m256 vqf = _mm256_cvtepi32_ps(vq32);
+    __m256 vdeq = _mm256_fmadd_ps(vqf, vscale, vbias);
+    __m256 diff = _mm256_sub_ps(va, vdeq);
+    sum = _mm256_fmadd_ps(diff, diff, sum);
+  }
+  float res[8];
+  _mm256_storeu_ps(res, sum);
+  float dist_sq =
+      res[0] + res[1] + res[2] + res[3] + res[4] + res[5] + res[6] + res[7];
+  for (; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    float diff = a[i] - deq;
+    dist_sq += diff * diff;
+  }
+  return sqrtf(dist_sq);
+}
+
 __attribute__((target("avx512f"))) static float
 compute_dot_product_avx512(const float *a, const float *b, int dim) {
   __m512 sum = _mm512_setzero_ps();
@@ -180,6 +259,55 @@ compute_cosine_similarity_avx512(const float *a, const float *b, int dim) {
   if (norm_a == 0.0f || norm_b == 0.0f)
     return 0.0f;
   return dot / (norm_a * norm_b);
+}
+
+__attribute__((target("avx512f"))) static float
+compute_sq8_dot_product_avx512(const float *a, const uint8_t *q, int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  __m512 vscale = _mm512_set1_ps(inv_scale);
+  __m512 vbias = _mm512_set1_ps(-1.0f);
+  __m512 sum = _mm512_setzero_ps();
+  int i = 0;
+  for (; i <= dim - 16; i += 16) {
+    __m512 va = _mm512_loadu_ps(&a[i]);
+    __m128i vq8 = _mm_loadu_si128((const __m128i *)&q[i]);
+    __m512i vq32 = _mm512_cvtepu8_epi32(vq8);
+    __m512 vqf = _mm512_cvtepi32_ps(vq32);
+    __m512 vdeq = _mm512_fmadd_ps(vqf, vscale, vbias);
+    sum = _mm512_fmadd_ps(va, vdeq, sum);
+  }
+  float dot = _mm512_reduce_add_ps(sum);
+  for (; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    dot += a[i] * deq;
+  }
+  return dot;
+}
+
+__attribute__((target("avx512f"))) static float
+compute_sq8_euclidean_distance_avx512(const float *a, const uint8_t *q,
+                                      int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  __m512 vscale = _mm512_set1_ps(inv_scale);
+  __m512 vbias = _mm512_set1_ps(-1.0f);
+  __m512 sum = _mm512_setzero_ps();
+  int i = 0;
+  for (; i <= dim - 16; i += 16) {
+    __m512 va = _mm512_loadu_ps(&a[i]);
+    __m128i vq8 = _mm_loadu_si128((const __m128i *)&q[i]);
+    __m512i vq32 = _mm512_cvtepu8_epi32(vq8);
+    __m512 vqf = _mm512_cvtepi32_ps(vq32);
+    __m512 vdeq = _mm512_fmadd_ps(vqf, vscale, vbias);
+    __m512 diff = _mm512_sub_ps(va, vdeq);
+    sum = _mm512_fmadd_ps(diff, diff, sum);
+  }
+  float dist_sq = _mm512_reduce_add_ps(sum);
+  for (; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    float diff = a[i] - deq;
+    dist_sq += diff * diff;
+  }
+  return sqrtf(dist_sq);
 }
 #endif
 
@@ -252,13 +380,17 @@ static float compute_cosine_similarity_neon(const float *a, const float *b,
 }
 #endif
 
-/* Function pointers */
+/* function pointers */
 static float (*fn_compute_dot_product)(const float *, const float *,
                                        int) = compute_dot_product_ref;
 static float (*fn_compute_euclidean_distance)(
     const float *, const float *, int) = compute_euclidean_distance_ref;
 static float (*fn_compute_cosine_similarity)(
     const float *, const float *, int) = compute_cosine_similarity_ref;
+static float (*fn_compute_sq8_dot_product)(const float *, const uint8_t *,
+                                           int) = compute_sq8_dot_product_ref;
+static float (*fn_compute_sq8_euclidean_distance)(
+    const float *, const uint8_t *, int) = compute_sq8_euclidean_distance_ref;
 
 void vub_math_init(void) {
   static int initialized = 0;
@@ -270,10 +402,14 @@ void vub_math_init(void) {
     fn_compute_dot_product = compute_dot_product_avx512;
     fn_compute_euclidean_distance = compute_euclidean_distance_avx512;
     fn_compute_cosine_similarity = compute_cosine_similarity_avx512;
+    fn_compute_sq8_dot_product = compute_sq8_dot_product_avx512;
+    fn_compute_sq8_euclidean_distance = compute_sq8_euclidean_distance_avx512;
   } else if (__builtin_cpu_supports("avx2")) {
     fn_compute_dot_product = compute_dot_product_avx2;
     fn_compute_euclidean_distance = compute_euclidean_distance_avx2;
     fn_compute_cosine_similarity = compute_cosine_similarity_avx2;
+    fn_compute_sq8_dot_product = compute_sq8_dot_product_avx2;
+    fn_compute_sq8_euclidean_distance = compute_sq8_euclidean_distance_avx2;
   }
 #elif defined(VUB_ARCH_ARM)
   /* NEON is mostly ubiquitous on arm64, so we enable it by default */
@@ -295,4 +431,13 @@ float vub_compute_euclidean_distance(const float *a, const float *b, int dim) {
 
 float vub_compute_cosine_similarity(const float *a, const float *b, int dim) {
   return fn_compute_cosine_similarity(a, b, dim);
+}
+
+float vub_compute_sq8_dot_product(const float *a, const uint8_t *q, int dim) {
+  return fn_compute_sq8_dot_product(a, q, dim);
+}
+
+float vub_compute_sq8_euclidean_distance(const float *a, const uint8_t *q,
+                                         int dim) {
+  return fn_compute_sq8_euclidean_distance(a, q, dim);
 }

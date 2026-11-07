@@ -173,7 +173,7 @@ class VUBClient:
             raise RuntimeError("msgpack library is required for fingerprint operations.")
 
     def query(self, text, top_k=5, filter_tag=None, recent_first=False, early_term_threshold=0.0,
-              strategy=None, min_matching_slices=None, pool_factor=None, start_time=None, end_time=None):
+              strategy=None, start_time=None, end_time=None):
         vector = self.get_vector(text)
         if HAS_MSGPACK:
             payload = {
@@ -185,10 +185,6 @@ class VUBClient:
                 payload["filter_tag"] = filter_tag
             if strategy:
                 payload["strategy"] = strategy
-                if min_matching_slices is not None:
-                    payload["min_matching_slices"] = min_matching_slices
-                if pool_factor is not None:
-                    payload["pool_factor"] = pool_factor
                 if start_time is not None:
                     payload["start_time"] = start_time
                 if end_time is not None:
@@ -227,40 +223,6 @@ class VUBClient:
             return self._send_msgpack({"cmd": "save"})
         else:
             return self._send_text("save")
-
-    def analyze_scoring_range(self, low_idx, high_idx):
-        if HAS_MSGPACK:
-            payload = {
-                "cmd": "analyze_scoring_range",
-                "low_idx": low_idx,
-                "high_idx": high_idx
-            }
-            return self._send_msgpack(payload)
-        else:
-            return self._send_text(f"analyze_scoring_range {low_idx} {high_idx}")
-
-    def get_tags_common_prefix(self):
-        if HAS_MSGPACK:
-            return self._send_msgpack({"cmd": "get_tags_common_prefix"})
-        else:
-            return self._send_text("get_tags_common_prefix")
-
-    def query_max_subarray(self, low_idx, high_idx):
-        if HAS_MSGPACK:
-            payload = {
-                "cmd": "query_max_subarray",
-                "low_idx": low_idx,
-                "high_idx": high_idx
-            }
-            return self._send_msgpack(payload)
-        else:
-            return self._send_text(f"query_max_subarray {low_idx} {high_idx}")
-
-    def get_tags_sequence_hash(self):
-        if HAS_MSGPACK:
-            return self._send_msgpack({"cmd": "get_tags_sequence_hash"})
-        else:
-            return self._send_text("get_tags_sequence_hash")
 
     def get_popular_tags(self, max_k=10):
         if HAS_MSGPACK:
@@ -310,22 +272,6 @@ def main():
     # Shutdown command
     subparsers.add_parser("shutdown", help="Shutdown database server")
 
-    # Analyze Scoring Range command
-    asr_parser = subparsers.add_parser("analyze-scoring-range", help="Analyze segment scores in a range")
-    asr_parser.add_argument("low_idx", type=int, help="Low segment index")
-    asr_parser.add_argument("high_idx", type=int, help="High segment index")
-
-    # Get Tags Common Prefix command
-    subparsers.add_parser("get-tags-common-prefix", help="Get longest common prefix of tags")
-
-    # Query Max Subarray command
-    qms_parser = subparsers.add_parser("query-max-subarray", help="Get max contiguous subarray sum of segment weights")
-    qms_parser.add_argument("low_idx", type=int, help="Low segment index")
-    qms_parser.add_argument("high_idx", type=int, help="High segment index")
-
-    # Get Tags Sequence Hash command
-    subparsers.add_parser("get-tags-sequence-hash", help="Get sequence rolling hash of database tags")
-
     # Get Popular Tags command
     gpt_parser = subparsers.add_parser("get-popular-tags", help="Get sliding top popular queried tags")
     gpt_parser.add_argument("--max-k", type=int, default=10, help="Max number of popular tags to return")
@@ -342,14 +288,6 @@ def main():
         print(client.delete(args.id))
     elif args.command == "query":
         print(client.query(args.text, args.top_k))
-    elif args.command == "analyze-scoring-range":
-        print(client.analyze_scoring_range(args.low_idx, args.high_idx))
-    elif args.command == "get-tags-common-prefix":
-        print(client.get_tags_common_prefix())
-    elif args.command == "query-max-subarray":
-        print(client.query_max_subarray(args.low_idx, args.high_idx))
-    elif args.command == "get-tags-sequence-hash":
-        print(client.get_tags_sequence_hash())
     elif args.command == "get-popular-tags":
         print(client.get_popular_tags(args.max_k))
     elif args.command == "save":

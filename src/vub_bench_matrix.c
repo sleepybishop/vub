@@ -14,11 +14,8 @@ typedef enum {
   BENCH_EXACT,
   BENCH_APPROX,
   BENCH_RECENT,
-  BENCH_SLICED,
-  BENCH_POOLED,
   BENCH_HNSW,
   BENCH_SQ8,
-  BENCH_HYBRID,
   BENCH_RANGE,
   BENCH_MIXED_APPROX
 } bench_kind_t;
@@ -143,11 +140,6 @@ static int execute_query(query_thread_arg_t *arg, int global_index,
     return vub_query_approx(arg->ctx, query, NULL, arg->top_k, 100, results);
   case BENCH_RECENT:
     return vub_query_recent(arg->ctx, query, NULL, arg->top_k, 2.0f, results);
-  case BENCH_SLICED:
-    return vub_query_sliced_lsh(arg->ctx, query, NULL, arg->top_k, 1, results);
-  case BENCH_POOLED:
-    return vub_query_pooled_coarse(arg->ctx, query, NULL, arg->top_k, 4,
-                                   results);
   case BENCH_HNSW:
     return vub_query_hnsw_ef(arg->ctx, query, NULL, arg->top_k,
                              arg->range_fraction > 0.0
@@ -156,8 +148,6 @@ static int execute_query(query_thread_arg_t *arg, int global_index,
                              results);
   case BENCH_SQ8:
     return vub_query_sq8(arg->ctx, query, NULL, arg->top_k, results);
-  case BENCH_HYBRID:
-    return vub_query_hybrid_rrf(arg->ctx, query, NULL, arg->top_k, results);
   case BENCH_RANGE: {
     int width = (int)((double)arg->total_segments * arg->range_fraction);
     if (width < 1) {
@@ -598,10 +588,7 @@ int main(int argc, char **argv) {
   } query_cases[] = {{BENCH_EXACT, "exact"},
                      {BENCH_APPROX, "coarse_lsh"},
                      {BENCH_RECENT, "recent_exhaustive"},
-                     {BENCH_SLICED, "sliced"},
-                     {BENCH_POOLED, "pooled"},
-                     {BENCH_SQ8, "sq8"},
-                     {BENCH_HYBRID, "hybrid"}};
+                     {BENCH_SQ8, "sq8"}};
   int case_count = (int)(sizeof(query_cases) / sizeof(query_cases[0]));
   int total_segments = entries * segments_per_entry;
   for (i = 0; i < case_count; i++) {

@@ -4,7 +4,7 @@ use warnings;
 use Test::More;
 use Time::HiRes qw(sleep);
 
-plan tests => 15;
+plan tests => 10;
 
 # Environment setup
 $ENV{VUB_HOST} = '127.0.0.1';
@@ -59,24 +59,7 @@ my $query_out = `./vub_tool query "machine learning" 1`;
 like($query_out, qr/Status:\s*ok/, 'query response status is ok');
 like($query_out, qr/ID:\s*doc1,\s*Score:\s*0\.[0-9]+/, 'query returns doc1 with similarity score');
 
-# Test 4.5: Analyze range scoring
-my $stats_out = `./vub_tool analyze_scoring_range 0 0`;
-like($stats_out, qr/ok:\s*sum=1\.0/, 'analyze_scoring_range command returns sum=1.0');
-like($stats_out, qr/average=1\.0/, 'analyze_scoring_range command returns average=1.0');
-
-# Test 4.6: Get tags common prefix
-my $prefix_out = `./vub_tool get_tags_common_prefix`;
-like($prefix_out, qr/ok:\s*prefix=/, 'get_tags_common_prefix returns prefix');
-
-# Test 4.7: Query max subarray
-my $maxsub_out = `./vub_tool query_max_subarray 0 0`;
-like($maxsub_out, qr/ok:\s*max_sum=1\.0/, 'query_max_subarray returns correct max sum');
-
-# Test 4.8: Get tags sequence hash
-my $seqhash_out = `./vub_tool get_tags_sequence_hash`;
-like($seqhash_out, qr/ok:\s*hash=/, 'get_tags_sequence_hash returns sequence hash');
-
-# Test 4.9: Get popular tags
+# Test 4.5: Get popular tags
 my $poptags_out = `./vub_tool get_popular_tags 5`;
 like($poptags_out, qr/ok:\s*count=/, 'get_popular_tags returns popular tags count');
 

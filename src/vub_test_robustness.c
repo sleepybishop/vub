@@ -1,6 +1,7 @@
 #include "vub_engine.h"
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +17,19 @@ static void check(int condition, const char *description) {
     failures++;
 }
 
+static void *short_lived_reader(void *arg) {
+  vub_ctx_t *ctx = (vub_ctx_t *)arg;
+  float q[] = {1.0f, 0.0f, 0.0f};
+  vub_query_result_t res = {0};
+  int c = vub_query_hnsw(ctx, q, NULL, 1, &res);
+  if (c > 0) {
+    vub_query_results_free(&res, c);
+  }
+  return NULL;
+}
+
 int main(void) {
-  printf("1..26\n");
+  printf("1..28\n");
 
   check(vub_init(NULL) == NULL, "rejects a NULL configuration");
 
@@ -55,8 +67,8 @@ int main(void) {
         "rejects a non-positive query limit");
   check(vub_query_recent(NULL, vector, NULL, 1, 0.0f, &result) < 0,
         "rejects a NULL context in recent queries");
-  check(vub_query_pooled_coarse(NULL, vector, NULL, 1, 4, &result) < 0,
-        "rejects a NULL context in pooled queries");
+  check(vub_query_sq8(NULL, vector, NULL, 1, &result) < 0,
+        "rejects a NULL context in SQ8 queries");
   check(vub_query_range(ctx, vector, -1.0f, 2.0f, NULL, 1, &result) < 0,
         "rejects a negative query range");
   check(vub_insert_sequence(ctx, "seq", &event, 0) < 0,
@@ -83,6 +95,46 @@ int main(void) {
   long_tag[sizeof(long_tag) - 1] = '\0';
   check(vub_query(ctx, vector, long_tag, 1, &result) == 0,
         "handles an overlong popularity tag without overflowing");
+
+  /* verify >64 sequential reader threads reclaim RCU reader slots */
+  int rcu_ok = 1;
+  int t;
+  for (t = 0; t < 80; t++) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, short_lived_reader, ctx) != 0) {
+      rcu_ok = 0;
+      break;
+    }
+    pthread_join(th, NULL);
+  }
+  check(rcu_ok, "reclaims RCU reader slots across >64 exited threads");
+
+  /* verify Euclidean vub_query_recent early termination with positive threshold
+   */
+  vub_config_t euc_cfg = {
+      .dimension = 3, .max_entries = 8, .metric = VUB_METRIC_EUCLIDEAN};
+  vub_ctx_t *euc_ctx = vub_init(&euc_cfg);
+  int euc_ok = 0;
+  if (euc_ctx) {
+    float v_far[] = {10.0f, 0.0f, 0.0f};
+    float v_near[] = {1.1f, 0.0f, 0.0f};
+    vub_segment_t s_far = {.vector = v_far, .boost = 1.0f};
+    vub_segment_t s_near = {.vector = v_near, .boost = 1.0f};
+    vub_insert_segments(euc_ctx, "far", &s_far, 1, NULL, 0);
+    vub_insert_segments(euc_ctx, "near", &s_near, 1, NULL, 0);
+    vub_query_result_t euc_res = {0};
+    int c = vub_query_recent(euc_ctx, vector, NULL, 1, 0.5f, &euc_res);
+    if (c == 1 && euc_res.id && strcmp(euc_res.id, "near") == 0) {
+      euc_ok = 1;
+    }
+    if (c > 0) {
+      vub_query_results_free(&euc_res, c);
+    }
+    vub_destroy(euc_ctx);
+  }
+  check(
+      euc_ok,
+      "terminates early in Euclidean recent query when distance <= threshold");
 
   char valid_path[128];
   char corrupt_path[128];
