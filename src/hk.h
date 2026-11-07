@@ -18,7 +18,7 @@ typedef struct {
 
 /* helper hash function for heavykeeper */
 static inline uint32_t hk_hash(uint32_t item, int seed) {
-  return fnv1a_32_int(item, (uint32_t)seed);
+  return murmur3_32_int(item, (uint32_t)seed);
 }
 
 /* fast xorshift32 float in [0, 1) */

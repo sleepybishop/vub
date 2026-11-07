@@ -158,7 +158,7 @@ static void vub_id_table_rehash(vub_ctx_t *ctx) {
     if (!entry) {
       continue;
     }
-    uint32_t h = fnv1a_32(entry->id, (uint32_t)strlen(entry->id), 0);
+    uint32_t h = murmur3_32(entry->id, (uint32_t)strlen(entry->id), 0);
     size_t slot = (size_t)h & mask;
     while (ctx->id_table[slot].entry_idx >= 0) {
       slot = (slot + 1) & mask;
@@ -172,7 +172,7 @@ static int vub_id_table_insert_raw(vub_id_slot_t *table, size_t capacity,
                                    size_t *tombstones,
                                    vub_entry_t *const *entries, const char *id,
                                    int entry_idx) {
-  uint32_t h = fnv1a_32(id, (uint32_t)strlen(id), 0);
+  uint32_t h = murmur3_32(id, (uint32_t)strlen(id), 0);
   size_t mask = capacity - 1;
   size_t slot = (size_t)h & mask;
   ssize_t first_tomb = -1;
@@ -220,7 +220,7 @@ static void vub_id_table_insert(vub_ctx_t *ctx, const char *id, int entry_idx) {
 
 static void vub_id_table_update_index(vub_ctx_t *ctx, const char *id,
                                       int new_idx) {
-  uint32_t h = fnv1a_32(id, (uint32_t)strlen(id), 0);
+  uint32_t h = murmur3_32(id, (uint32_t)strlen(id), 0);
   size_t mask = ctx->id_table_capacity - 1;
   size_t slot = (size_t)h & mask;
   size_t probes;
@@ -239,7 +239,7 @@ static void vub_id_table_update_index(vub_ctx_t *ctx, const char *id,
 }
 
 static int vub_id_table_remove(vub_ctx_t *ctx, const char *id) {
-  uint32_t h = fnv1a_32(id, (uint32_t)strlen(id), 0);
+  uint32_t h = murmur3_32(id, (uint32_t)strlen(id), 0);
   size_t mask = ctx->id_table_capacity - 1;
   size_t slot = (size_t)h & mask;
   size_t probes;
@@ -574,7 +574,7 @@ vub_metric_t vub_metric(vub_ctx_t *ctx) {
 }
 
 static int vub_find_writer_idx(vub_ctx_t *ctx, const char *id) {
-  uint32_t h = fnv1a_32(id, (uint32_t)strlen(id), 0);
+  uint32_t h = murmur3_32(id, (uint32_t)strlen(id), 0);
   return vub_id_table_find(ctx->id_table, ctx->id_table_capacity, ctx->entries,
                            id, h);
 }

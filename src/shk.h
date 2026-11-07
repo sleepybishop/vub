@@ -325,7 +325,7 @@ static inline void recount_heap_items(shk_t *sketch) {
     uint32_t max_sum = 0;
 
     for (uint32_t r = 0; r < sketch->depth; r++) {
-      uint32_t k = (fnv1a_32(item, strlen(item), r) % width) + r * width;
+      uint32_t k = (murmur3_32(item, strlen(item), r) % width) + r * width;
       bucket_t *b = &sketch->buckets[k];
       if (b->fingerprint != fingerprint)
         continue;
@@ -365,12 +365,12 @@ static inline void shk_ticks(shk_t *sketch, uint32_t n) {
 /* add an item to the sketch */
 static inline int shk_add(shk_t *sketch, const char *item, uint32_t increment) {
   uint32_t max_sum = 0;
-  uint32_t fingerprint = fnv1a_32(item, strlen(item), 4848280);
+  uint32_t fingerprint = murmur3_32(item, strlen(item), 4848280);
   uint32_t width = sketch->width;
   uint32_t d = sketch->bucket_history_length;
 
   for (uint32_t r = 0; r < sketch->depth; r++) {
-    uint32_t k = (fnv1a_32(item, strlen(item), r) % width) + r * width;
+    uint32_t k = (murmur3_32(item, strlen(item), r) % width) + r * width;
     bucket_t *b = &sketch->buckets[k];
     uint32_t count = b->counts_sum;
 

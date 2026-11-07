@@ -2,32 +2,72 @@
 #define VUB_MATH_H
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* FNV-1a 32-bit hash function */
-static inline uint32_t fnv1a_32(const char *key, uint32_t len, uint32_t seed) {
-  uint32_t h = seed ^ 2166136261U;
-  for (uint32_t i = 0; i < len; i++) {
-    h ^= (uint8_t)key[i];
-    h *= 16777619;
-  }
+/* murmurhash3 32-bit finalizer */
+static inline uint32_t murmur3_fmix32(uint32_t h) {
+  h ^= h >> 16;
+  h *= 0x85ebca6bU;
+  h ^= h >> 13;
+  h *= 0xc2b2ae35U;
+  h ^= h >> 16;
   return h;
 }
 
-static inline uint32_t fnv1a_32_int(uint32_t item, uint32_t seed) {
-  uint32_t h = seed ^ 2166136261U;
-  h ^= (item & 0xFF);
-  h *= 16777619;
-  h ^= ((item >> 8) & 0xFF);
-  h *= 16777619;
-  h ^= ((item >> 16) & 0xFF);
-  h *= 16777619;
-  h ^= ((item >> 24) & 0xFF);
-  h *= 16777619;
-  return h;
+/* murmurhash3 32-bit hash function */
+static inline uint32_t murmur3_32(const char *key, uint32_t len,
+                                  uint32_t seed) {
+  const uint8_t *data = (const uint8_t *)key;
+  const uint32_t nblocks = len / 4;
+  uint32_t h1 = seed;
+  const uint32_t c1 = 0xcc9e2d51U;
+  const uint32_t c2 = 0x1b873593U;
+
+  for (uint32_t i = 0; i < nblocks; i++) {
+    uint32_t k1;
+    memcpy(&k1, data + (size_t)i * 4, sizeof(k1));
+    k1 *= c1;
+    k1 = (k1 << 15) | (k1 >> 17);
+    k1 *= c2;
+    h1 ^= k1;
+    h1 = (h1 << 13) | (h1 >> 19);
+    h1 = h1 * 5 + 0xe6546b64U;
+  }
+
+  const uint8_t *tail = data + (size_t)nblocks * 4;
+  uint32_t k1 = 0;
+  switch (len & 3) {
+  case 3:
+    k1 ^= (uint32_t)tail[2] << 16;
+    /* fallthrough */
+  case 2:
+    k1 ^= (uint32_t)tail[1] << 8;
+    /* fallthrough */
+  case 1:
+    k1 ^= (uint32_t)tail[0];
+    k1 *= c1;
+    k1 = (k1 << 15) | (k1 >> 17);
+    k1 *= c2;
+    h1 ^= k1;
+  }
+
+  h1 ^= len;
+  return murmur3_fmix32(h1);
+}
+
+static inline uint32_t murmur3_32_int(uint32_t item, uint32_t seed) {
+  uint32_t k1 = item * 0xcc9e2d51U;
+  k1 = (k1 << 15) | (k1 >> 17);
+  k1 *= 0x1b873593U;
+  uint32_t h1 = seed ^ k1;
+  h1 = (h1 << 13) | (h1 >> 19);
+  h1 = h1 * 5 + 0xe6546b64U;
+  h1 ^= 4U;
+  return murmur3_fmix32(h1);
 }
 
 /* initialize the math library (auto-detects SIMD capabilities) */
