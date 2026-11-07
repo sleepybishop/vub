@@ -1,7 +1,5 @@
 #include "vub_engine.h"
-#include <errno.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,26 +11,24 @@
 typedef struct {
   vub_ctx_t *ctx;
   const float *vector;
+  pthread_rwlock_t *rwlock; /* NULL for lock-free read-only test */
   int failures;
 } thread_arg_t;
-
-typedef struct {
-  vub_ctx_t *ctx;
-  vub_segment_t *segments;
-  int segment_count;
-  int started;
-  int done;
-  int result;
-} bulk_writer_arg_t;
 
 static void *reader_main(void *opaque) {
   thread_arg_t *arg = (thread_arg_t *)opaque;
   int i;
   for (i = 0; i < READER_ITERATIONS; i++) {
+    if (arg->rwlock) {
+      pthread_rwlock_rdlock(arg->rwlock);
+    }
     vub_query_result_t result = {0};
     int count = (i & 1)
                     ? vub_query_hnsw(arg->ctx, arg->vector, NULL, 1, &result)
                     : vub_query(arg->ctx, arg->vector, NULL, 1, &result);
+    if (arg->rwlock) {
+      pthread_rwlock_unlock(arg->rwlock);
+    }
     if (count != 1 || !result.id || strcmp(result.id, "shared") != 0) {
       __atomic_add_fetch(&arg->failures, 1, __ATOMIC_RELAXED);
     }
@@ -50,20 +46,14 @@ static void *writer_main(void *opaque) {
     uint8_t metadata[sizeof(i)];
     memcpy(metadata, &i, sizeof(i));
     vub_segment_t segment = {.vector = (float *)arg->vector, .boost = 1.0f};
-    if (vub_insert_segments(arg->ctx, "shared", &segment, 1, metadata,
-                            (int)sizeof(metadata)) != 1) {
+    pthread_rwlock_wrlock(arg->rwlock);
+    int rc = vub_insert_segments(arg->ctx, "shared", &segment, 1, metadata,
+                                 (int)sizeof(metadata));
+    pthread_rwlock_unlock(arg->rwlock);
+    if (rc != 1) {
       __atomic_add_fetch(&arg->failures, 1, __ATOMIC_RELAXED);
     }
   }
-  return NULL;
-}
-
-static void *bulk_writer_main(void *opaque) {
-  bulk_writer_arg_t *arg = (bulk_writer_arg_t *)opaque;
-  __atomic_store_n(&arg->started, 1, __ATOMIC_RELEASE);
-  arg->result = vub_insert_segments(arg->ctx, "bulk", arg->segments,
-                                    arg->segment_count, NULL, 0);
-  __atomic_store_n(&arg->done, 1, __ATOMIC_RELEASE);
   return NULL;
 }
 
@@ -83,25 +73,46 @@ int main(void) {
   float vector[16] = {0};
   vector[0] = 1.0f;
   vub_segment_t segment = {.vector = vector, .boost = 1.0f};
-  int seeded = vub_insert_segments(ctx, "shared", &segment, 1, NULL, 0) == 0;
-  check(seeded, 2, "seeds the concurrently accessed entry");
+  int seeded = vub_insert_segments(ctx, "shared", &segment, 1, NULL, 0) == 0 &&
+               vub_compact_index(ctx) == 0;
+  check(seeded, 2, "seeds and compacts the shared entry");
 
-  thread_arg_t arg = {.ctx = ctx, .vector = vector, .failures = 0};
+  /* 1. pure lock-free concurrent readers across threads with zero locks */
+  thread_arg_t lockfree_arg = {
+      .ctx = ctx, .vector = vector, .rwlock = NULL, .failures = 0};
   pthread_t readers[READER_COUNT];
-  pthread_t writer;
   int created = 1;
   int i;
   for (i = 0; i < READER_COUNT; i++) {
-    if (pthread_create(&readers[i], NULL, reader_main, &arg) != 0) {
+    if (pthread_create(&readers[i], NULL, reader_main, &lockfree_arg) != 0) {
+      created = 0;
+      break;
+    }
+  }
+  for (i = 0; i < READER_COUNT && created; i++) {
+    pthread_join(readers[i], NULL);
+  }
+  check(created &&
+            __atomic_load_n(&lockfree_arg.failures, __ATOMIC_RELAXED) == 0,
+        3, "completes lock-free concurrent exact and HNSW queries");
+
+  /* 2. caller-synchronized concurrent readers and writer */
+  pthread_rwlock_t rwlock = PTHREAD_RWLOCK_INITIALIZER;
+  thread_arg_t synced_arg = {
+      .ctx = ctx, .vector = vector, .rwlock = &rwlock, .failures = 0};
+  pthread_t writer;
+  created = 1;
+  for (i = 0; i < READER_COUNT; i++) {
+    if (pthread_create(&readers[i], NULL, reader_main, &synced_arg) != 0) {
       created = 0;
       break;
     }
   }
   int readers_created = i;
-  if (created && pthread_create(&writer, NULL, writer_main, &arg) != 0) {
+  if (created && pthread_create(&writer, NULL, writer_main, &synced_arg) != 0) {
     created = 0;
   }
-  check(created, 3, "starts concurrent readers and writer");
+  check(created, 4, "starts caller-synced concurrent readers and writer");
 
   for (i = 0; i < readers_created; i++) {
     pthread_join(readers[i], NULL);
@@ -109,13 +120,13 @@ int main(void) {
   if (created) {
     pthread_join(writer, NULL);
   }
-  check(
-      created && __atomic_load_n(&arg.failures, __ATOMIC_RELAXED) == 0, 4,
-      "completes concurrent exact/HNSW queries and replacements consistently");
+  pthread_rwlock_destroy(&rwlock);
+  check(created && __atomic_load_n(&synced_arg.failures, __ATOMIC_RELAXED) == 0,
+        5, "completes caller-synced queries and replacements consistently");
 
   vub_query_result_t final_result = {0};
   int final_count = vub_query(ctx, vector, NULL, 1, &final_result);
-  check(final_count == 1 && ctx->current_count == 1, 5,
+  check(final_count == 1 && ctx->current_count == 1, 6,
         "retains one valid final entry");
   vub_query_results_free(&final_result, final_count);
 
@@ -127,60 +138,12 @@ int main(void) {
   contexts_ok = contexts_ok &&
                 vub_query(ctx, vector, NULL, 1, &first_result) == 1 &&
                 vub_query(second, vector, NULL, 1, &second_result) == 1;
-  check(contexts_ok, 6, "switches safely between RCU contexts on one thread");
+  check(contexts_ok, 7, "switches safely between contexts on one thread");
   vub_query_result_free(&first_result);
   vub_query_result_free(&second_result);
 
-  const int bulk_segment_count = 8192;
-  vub_segment_t *bulk_segments =
-      calloc((size_t)bulk_segment_count, sizeof(*bulk_segments));
-  int progress_ok = bulk_segments != NULL;
-  for (i = 0; progress_ok && i < bulk_segment_count; i++) {
-    bulk_segments[i].vector = vector;
-    bulk_segments[i].boost = 1.0f;
-  }
-  bulk_writer_arg_t bulk = {.ctx = ctx,
-                            .segments = bulk_segments,
-                            .segment_count = bulk_segment_count};
-  pthread_t bulk_writer;
-  int bulk_created =
-      progress_ok &&
-      pthread_create(&bulk_writer, NULL, bulk_writer_main, &bulk) == 0;
-  while (bulk_created && !__atomic_load_n(&bulk.started, __ATOMIC_ACQUIRE)) {
-    sched_yield();
-  }
-
-  int observed_writer_lock = 0;
-  while (bulk_created && !__atomic_load_n(&bulk.done, __ATOMIC_ACQUIRE)) {
-    int lock_result = pthread_mutex_trylock(&ctx->writer_mutex);
-    if (lock_result == EBUSY) {
-      observed_writer_lock = 1;
-      break;
-    }
-    if (lock_result == 0) {
-      pthread_mutex_unlock(&ctx->writer_mutex);
-    }
-    sched_yield();
-  }
-
-  vub_query_result_t progress_result = {0};
-  int progress_count = observed_writer_lock
-                           ? vub_query(ctx, vector, NULL, 1, &progress_result)
-                           : -1;
-  progress_ok = bulk_created && observed_writer_lock && progress_count == 1 &&
-                !__atomic_load_n(&bulk.done, __ATOMIC_ACQUIRE);
-  vub_query_results_free(&progress_result,
-                         progress_count > 0 ? progress_count : 0);
-  if (bulk_created) {
-    pthread_join(bulk_writer, NULL);
-    progress_ok = progress_ok && bulk.result == 0;
-  }
-  free(bulk_segments);
-  check(progress_ok, 7,
-        "reader completes while a writer holds the mutation lock");
-
   vub_destroy(second);
   vub_destroy(ctx);
-  return !seeded || !created || arg.failures != 0 || final_count != 1 ||
-         !contexts_ok || !progress_ok;
+  return !seeded || !created || lockfree_arg.failures != 0 ||
+         synced_arg.failures != 0 || final_count != 1 || !contexts_ok;
 }

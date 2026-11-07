@@ -1,68 +1,67 @@
-# Makefile for compiling the vub project
+# Makefile for compiling the vub library, benchmarks, and test suite
 
 CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -g -O2 -MMD -MP -D_GNU_SOURCE -DPICOEV=1
-CFLAGS += -I./deps/picoev -I./deps/inih -I./deps/bsd -I./deps/cmsgpack -I./deps/vex
-
+AR = ar
+CFLAGS = -Wall -Wextra -std=c99 -g -O2 -MMD -MP -D_GNU_SOURCE -I./deps/vex
 LDFLAGS = -lm -lpthread
 
-DEPS_OBJS = \
-    deps/picoev/picoev_epoll.o \
-    deps/inih/ini.o \
-    deps/cmsgpack/cmsgpack.o
-
+LIBVUB = src/libvub.a
 ENGINE_OBJS = \
     src/vub_math.o \
     src/vub_engine.o \
     src/vub_arena.o
 
-TARGETS = src/vub_server src/vub_tool src/vub_bench src/vub_bench_matrix src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency src/vub_test_search
+TARGETS = \
+    $(LIBVUB) \
+    src/vub_bench \
+    src/vub_bench_matrix \
+    src/vub_test_sequence \
+    src/vub_test_features \
+    src/vub_test_ekg \
+    src/vub_test_robustness \
+    src/vub_test_concurrency \
+    src/vub_test_search
 
 all: $(TARGETS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-src/vub_server: src/vub_server.o $(ENGINE_OBJS) $(DEPS_OBJS)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-
-src/vub_tool: src/vub_tool.o $(DEPS_OBJS) deps/vex/libvex.a
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+$(LIBVUB): $(ENGINE_OBJS)
+	$(AR) rcs $@ $^
 
 deps/vex/libvex.a:
 	$(MAKE) -C deps/vex
 
-src/vub_bench: src/vub_bench.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_bench: src/vub_bench.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_bench_matrix: src/vub_bench_matrix.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_bench_matrix: src/vub_bench_matrix.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_test_sequence: src/vub_test_sequence.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_test_sequence: src/vub_test_sequence.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_test_ekg: src/vub_test_ekg.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_test_ekg: src/vub_test_ekg.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_test_features: src/vub_test_features.o $(ENGINE_OBJS) $(DEPS_OBJS) deps/vex/libvex.a
+src/vub_test_features: src/vub_test_features.o $(LIBVUB) deps/vex/libvex.a
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_test_robustness: src/vub_test_robustness.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_test_robustness: src/vub_test_robustness.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_test_concurrency: src/vub_test_concurrency.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_test_concurrency: src/vub_test_concurrency.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-src/vub_test_search: src/vub_test_search.o $(ENGINE_OBJS) $(DEPS_OBJS)
+src/vub_test_search: src/vub_test_search.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 indent:
 	clang-format -i src/*.c src/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h 2>/dev/null || true
 
 clean:
-	rm -f src/*.o src/vub_server src/vub_tool src/vub_bench src/vub_bench_matrix src/vub_test_sequence src/vub_test_features src/vub_test_ekg src/vub_test_robustness src/vub_test_concurrency src/vub_test_search
-	rm -f src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d
-	rm -f deps/picoev/*.o deps/inih/*.o deps/cmsgpack/*.o
+	rm -f src/*.o src/*.d $(TARGETS)
 	$(MAKE) -C deps/vex clean
 
 check: all
@@ -76,4 +75,4 @@ bench-1m: src/vub_bench_matrix
 
 .PHONY: all clean check indent bench-100k bench-1m
 
--include $(wildcard src/*.d deps/picoev/*.d deps/inih/*.d deps/cmsgpack/*.d)
+-include $(wildcard src/*.d)

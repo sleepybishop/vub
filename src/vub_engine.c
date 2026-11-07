@@ -1,15 +1,14 @@
-#define URCU_IMPLEMENTATION
 #include "vub_engine.h"
 #include "vub_math.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define VUB_ENTRY_BLOCK_SIZE 1024
 #define VUB_HNSW_MAX_LEVEL 31
 
 typedef struct vub_id_slot {
@@ -17,12 +16,8 @@ typedef struct vub_id_slot {
   int entry_idx; /* >= 0: active index, -1: empty, -2: tombstone */
 } vub_id_slot_t;
 
-typedef struct vub_entry_block {
-  size_t references;
-  vub_entry_t *entries[VUB_ENTRY_BLOCK_SIZE];
-} vub_entry_block_t;
-
 typedef struct {
+  const vub_entry_t *entry;
   const char *tag;
   int entry_idx;
   int segment_idx;
@@ -35,13 +30,11 @@ typedef struct {
 } vub_seq_posting_t;
 
 typedef struct vub_inv_snapshot {
-  size_t references;
   vub_seq_posting_t *postings;
   int posting_count;
 } vub_inv_snapshot_t;
 
 typedef struct vub_hnsw_index {
-  size_t references;
   vub_graph_node_t *nodes;
   int node_count;
   int node_capacity;
@@ -51,39 +44,16 @@ typedef struct vub_hnsw_index {
   size_t layer_slots;
   int entry_point;
   int max_level;
-  int indexed_entries;
   vub_tag_posting_t *tag_postings;
   int tag_posting_count;
 } vub_hnsw_index_t;
 
-typedef struct vub_read_view {
-  int current_count;
-  vub_metric_t metric;
-  vub_entry_block_t **entry_blocks;
-  int entry_block_count;
-  vub_inv_snapshot_t *inv_snapshot;
-  vub_hnsw_index_t *hnsw_index;
-  int hnsw_m;
-  int hnsw_ef_construction;
-  int hnsw_ef_search;
-  int hnsw_indexed_entries;
-  int hnsw_delta_nodes;
-} vub_read_view_t;
-
-static void vub_arena_destroy_callback(void *ptr) {
-  vub_arena_destroy((vub_arena_t *)ptr);
-}
-
-static int vub_publish_read_view(vub_ctx_t *ctx, int append_only,
-                                 int changed_idx, int force_compact);
-static int vub_publish_read_view_data(vub_ctx_t *ctx, vub_entry_t **entries,
-                                      int entry_count, vub_metric_t metric,
-                                      int append_only, int changed_idx,
-                                      int force_compact);
-static void vub_read_view_free(void *ptr);
+static int vub_rebuild_hnsw(vub_ctx_t *ctx);
+static int vub_rebuild_inv_snapshot(vub_ctx_t *ctx);
+static void vub_hnsw_index_free(vub_hnsw_index_t *index);
+static void vub_inv_snapshot_free(vub_inv_snapshot_t *snapshot);
 static void vub_hnsw_thread_cleanup(void);
 static void vub_scratchpad_thread_cleanup(void);
-static vub_entry_t *vub_view_entry_at(const vub_read_view_t *view, int index);
 
 static size_t vub_next_power_of_two(size_t value) {
   size_t result = 1;
@@ -259,46 +229,6 @@ static int vub_id_table_remove(vub_ctx_t *ctx, const char *id) {
   return -1;
 }
 
-static vub_entry_t *vub_entry_at(const vub_ctx_t *ctx, int index) {
-  if (!ctx || index < 0 || index >= ctx->current_count) {
-    return NULL;
-  }
-  if (ctx->entry_blocks) {
-    int block = index / VUB_ENTRY_BLOCK_SIZE;
-    int offset = index % VUB_ENTRY_BLOCK_SIZE;
-    if (block >= ctx->entry_block_count || !ctx->entry_blocks[block]) {
-      return NULL;
-    }
-    return ctx->entry_blocks[block]->entries[offset];
-  }
-  return ctx->entries[index];
-}
-
-/* bind query code to the immutable state captured by urcu_read_lock() */
-static vub_ctx_t *vub_bind_read_view(vub_ctx_t *owner, vub_ctx_t *bound) {
-  vub_read_view_t *view = (vub_read_view_t *)urcu_current_state(&owner->rcu);
-  if (!view) {
-    return owner;
-  }
-  memset(bound, 0, sizeof(*bound));
-  bound->dimension = owner->dimension;
-  bound->max_entries = owner->max_entries;
-  bound->metric = view->metric;
-  bound->projection_vectors = owner->projection_vectors;
-  bound->current_count = view->current_count;
-  bound->entry_blocks = view->entry_blocks;
-  bound->entry_block_count = view->entry_block_count;
-  bound->hnsw_index = view->hnsw_index;
-  bound->inv_snapshot = view->inv_snapshot;
-  bound->hnsw_m = view->hnsw_m;
-  bound->hnsw_ef_construction = view->hnsw_ef_construction;
-  bound->hnsw_ef_search = view->hnsw_ef_search;
-  bound->hnsw_delta_limit = owner->hnsw_delta_limit;
-  bound->hnsw_indexed_entries = view->hnsw_indexed_entries;
-  bound->hnsw_delta_nodes = view->hnsw_delta_nodes;
-  return bound;
-}
-
 /* deterministic PRNG to generate identical projection vectors across restarts
  */
 static float get_random_float_deterministic(unsigned int *state) {
@@ -349,11 +279,45 @@ static inline float vub_score_segment(vub_metric_t metric, int dimension,
 
 static void vub_record_filter_tag(vub_ctx_t *ctx, const char *filter_tag) {
   if (filter_tag && filter_tag[0] != '\0') {
-    pthread_mutex_lock(&ctx->shk_mutex);
-    shk_add(ctx->tag_popularity_sketch, filter_tag, 1);
-    shk_ticks(ctx->tag_popularity_sketch, 1);
-    pthread_mutex_unlock(&ctx->shk_mutex);
+    if (__atomic_exchange_n(&ctx->shk_busy, 1U, __ATOMIC_ACQUIRE) == 0U) {
+      shk_add(ctx->tag_popularity_sketch, filter_tag, 1);
+      shk_ticks(ctx->tag_popularity_sketch, 1);
+      __atomic_store_n(&ctx->shk_busy, 0U, __ATOMIC_RELEASE);
+    }
   }
+}
+
+static void vub_queue_hnsw_delta(vub_ctx_t *ctx, int entry_idx,
+                                 int segments_added) {
+  if (segments_added > 0) {
+    if (ctx->hnsw_delta_nodes <= INT_MAX - segments_added) {
+      ctx->hnsw_delta_nodes += segments_added;
+    } else {
+      ctx->hnsw_delta_nodes = INT_MAX;
+    }
+  }
+  if (ctx->hnsw_index && entry_idx >= 0 && entry_idx < ctx->max_entries &&
+      !ctx->hnsw_delta_queued[entry_idx]) {
+    ctx->hnsw_delta_queued[entry_idx] = 1;
+    ctx->hnsw_delta_entries[ctx->hnsw_delta_entry_count++] = entry_idx;
+  }
+}
+
+static int vub_maybe_compact_hnsw(vub_ctx_t *ctx) {
+  int active_graph_nodes = ctx->hnsw_index ? ctx->hnsw_index->node_count : 0;
+  int threshold = ctx->hnsw_delta_limit;
+  if (active_graph_nodes / 4 > threshold) {
+    threshold = active_graph_nodes / 4;
+  }
+  int cap = ctx->hnsw_delta_limit <= INT_MAX / 8 ? ctx->hnsw_delta_limit * 8
+                                                 : INT_MAX;
+  if (threshold > cap) {
+    threshold = cap;
+  }
+  if (ctx->hnsw_delta_nodes >= threshold) {
+    return vub_rebuild_hnsw(ctx);
+  }
+  return 0;
 }
 
 /* initialize the database context */
@@ -382,6 +346,7 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   ctx->max_entries = config->max_entries;
   ctx->metric = config->metric;
   ctx->current_count = 0;
+  ctx->published_count = 0;
   ctx->hnsw_m = config->hnsw_m > 0 ? config->hnsw_m : 16;
   ctx->hnsw_ef_construction =
       config->hnsw_ef_construction > 0 ? config->hnsw_ef_construction : 100;
@@ -402,7 +367,14 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   ctx->entries = calloc((size_t)config->max_entries, sizeof(vub_entry_t *));
   ctx->id_table =
       vub_id_table_create(config->max_entries, &ctx->id_table_capacity);
-  if (!ctx->entries || !ctx->id_table) {
+  ctx->hnsw_delta_entries =
+      malloc((size_t)config->max_entries * sizeof(*ctx->hnsw_delta_entries));
+  ctx->hnsw_delta_queued =
+      calloc((size_t)config->max_entries, sizeof(*ctx->hnsw_delta_queued));
+  if (!ctx->entries || !ctx->id_table || !ctx->hnsw_delta_entries ||
+      !ctx->hnsw_delta_queued) {
+    free(ctx->hnsw_delta_queued);
+    free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
     free(ctx->storage_file);
@@ -413,6 +385,8 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   /* initialize memory arena with 4MB pages */
   ctx->arena = vub_arena_create(4 * 1024 * 1024);
   if (!ctx->arena) {
+    free(ctx->hnsw_delta_queued);
+    free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
     free(ctx->storage_file);
@@ -424,6 +398,8 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   ctx->projection_vectors = malloc(32 * sizeof(float *));
   if (!ctx->projection_vectors) {
     vub_arena_destroy(ctx->arena);
+    free(ctx->hnsw_delta_queued);
+    free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
     free(ctx->storage_file);
@@ -442,6 +418,8 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       }
       free(ctx->projection_vectors);
       vub_arena_destroy(ctx->arena);
+      free(ctx->hnsw_delta_queued);
+      free(ctx->hnsw_delta_entries);
       free(ctx->id_table);
       free(ctx->entries);
       free(ctx->storage_file);
@@ -470,141 +448,89 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
   memset(&ctx->hk_sketch, 0, sizeof(ctx->hk_sketch));
 
   ctx->tag_popularity_sketch = shk_new(10, 1000, 512, 4, 0.95f, 10);
-  if (!ctx->tag_popularity_sketch ||
-      pthread_mutex_init(&ctx->shk_mutex, NULL) != 0) {
-    if (ctx->tag_popularity_sketch) {
-      shk_free(ctx->tag_popularity_sketch);
-    }
+  if (!ctx->tag_popularity_sketch) {
     for (j = 0; j < 32; j++) {
       free(ctx->projection_vectors[j]);
     }
     free(ctx->projection_vectors);
     vub_arena_destroy(ctx->arena);
+    free(ctx->hnsw_delta_queued);
+    free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
     free(ctx->storage_file);
     free(ctx);
-    return NULL;
-  }
-
-  urcu_init(&ctx->rcu, 128);
-  if (pthread_mutex_init(&ctx->writer_mutex, NULL) != 0) {
-    shk_free(ctx->tag_popularity_sketch);
-    pthread_mutex_destroy(&ctx->shk_mutex);
-    urcu_destroy(&ctx->rcu);
-    for (j = 0; j < 32; j++) {
-      free(ctx->projection_vectors[j]);
-    }
-    free(ctx->projection_vectors);
-    vub_arena_destroy(ctx->arena);
-    free(ctx->id_table);
-    free(ctx->entries);
-    free(ctx->storage_file);
-    free(ctx);
-    return NULL;
-  }
-
-  if (vub_publish_read_view(ctx, 0, -1, 0) != 0) {
-    vub_destroy(ctx);
     return NULL;
   }
 
   return ctx;
 }
 
-/* find an entry by ID */
+static int vub_find_writer_idx(const vub_ctx_t *ctx, const char *id) {
+  uint32_t h = murmur3_32(id, (uint32_t)strlen(id), 0);
+  return vub_id_table_find(ctx->id_table, ctx->id_table_capacity, ctx->entries,
+                           id, h);
+}
+
+/* find an entry by ID in O(1) */
 vub_entry_t *vub_find(vub_ctx_t *ctx, const char *id) {
   if (!ctx || !id || id[0] == '\0') {
     return NULL;
   }
-  if (ctx->entry_blocks) {
-    int i;
-    for (i = 0; i < ctx->current_count; i++) {
-      vub_entry_t *entry = vub_entry_at(ctx, i);
-      if (entry && entry->id[0] == id[0] && strcmp(entry->id, id) == 0) {
-        return entry;
-      }
-    }
-    return NULL;
-  }
-
-  vub_read_view_t *view = (vub_read_view_t *)urcu_current_state(&ctx->rcu);
-  int locked_here = 0;
-  if (!view) {
-    urcu_read_lock(&ctx->rcu);
-    view = (vub_read_view_t *)urcu_current_state(&ctx->rcu);
-    locked_here = 1;
-  }
-  vub_entry_t *found = NULL;
-  int entry_count = view ? view->current_count : ctx->current_count;
-  int i;
-  for (i = 0; i < entry_count; i++) {
-    vub_entry_t *entry = view ? vub_view_entry_at(view, i) : ctx->entries[i];
-    if (entry && entry->id[0] == id[0] && strcmp(entry->id, id) == 0) {
-      found = entry;
-      break;
-    }
-  }
-  if (locked_here) {
-    urcu_read_unlock(&ctx->rcu);
-  }
-  return found;
+  int idx = vub_find_writer_idx(ctx, id);
+  return idx >= 0 ? ctx->entries[idx] : NULL;
 }
 
 int vub_count(vub_ctx_t *ctx) {
   if (!ctx) {
     return 0;
   }
-  urcu_read_lock(&ctx->rcu);
-  vub_read_view_t *view = (vub_read_view_t *)urcu_current_state(&ctx->rcu);
-  int count = view ? view->current_count : 0;
-  urcu_read_unlock(&ctx->rcu);
-  return count;
+  return ctx->bulk_loading ? ctx->published_count : ctx->current_count;
 }
 
 vub_metric_t vub_metric(vub_ctx_t *ctx) {
   if (!ctx) {
     return VUB_METRIC_COSINE;
   }
-  urcu_read_lock(&ctx->rcu);
-  vub_read_view_t *view = (vub_read_view_t *)urcu_current_state(&ctx->rcu);
-  vub_metric_t metric = view ? view->metric : VUB_METRIC_COSINE;
-  urcu_read_unlock(&ctx->rcu);
-  return metric;
+  return ctx->metric;
 }
 
-static int vub_find_writer_idx(vub_ctx_t *ctx, const char *id) {
-  uint32_t h = murmur3_32(id, (uint32_t)strlen(id), 0);
-  return vub_id_table_find(ctx->id_table, ctx->id_table_capacity, ctx->entries,
-                           id, h);
-}
-
-/* internal helper to delete an entry (assumes writer_mutex is already held) */
 static int vub_delete_internal(vub_ctx_t *ctx, const char *id) {
   int idx = vub_id_table_remove(ctx, id);
   if (idx < 0) {
     return -1;
   }
+  vub_entry_t *removed = ctx->entries[idx];
+  int had_events = removed && removed->event_count > 0;
   int last_idx = ctx->current_count - 1;
   if (idx != last_idx) {
     vub_entry_t *moved = ctx->entries[last_idx];
     ctx->entries[idx] = moved;
     if (moved) {
       vub_id_table_update_index(ctx, moved->id, idx);
+      if (moved->in_hnsw) {
+        moved->in_hnsw = 0;
+        vub_queue_hnsw_delta(ctx, idx, moved->segment_count);
+      } else if (ctx->hnsw_index && ctx->hnsw_delta_queued[last_idx]) {
+        vub_queue_hnsw_delta(ctx, idx, 0);
+      }
+      if (moved->event_count > 0) {
+        had_events = 1;
+      }
     }
+  }
+  if (ctx->hnsw_index && last_idx >= 0) {
+    ctx->hnsw_delta_queued[last_idx] = 0;
   }
   ctx->entries[last_idx] = NULL;
   ctx->current_count--;
-  return 0;
-}
-
-static void vub_restore_entry_internal(vub_ctx_t *ctx, vub_entry_t *entry) {
-  if (!entry || ctx->current_count >= ctx->max_entries) {
-    return;
+  if (!ctx->bulk_loading) {
+    ctx->published_count = ctx->current_count;
+    if (had_events && ctx->inv_snapshot) {
+      (void)vub_rebuild_inv_snapshot(ctx);
+    }
   }
-  int idx = ctx->current_count++;
-  ctx->entries[idx] = entry;
-  vub_id_table_insert(ctx, entry->id, idx);
+  return 0;
 }
 
 /* insert or update document segments by ID */
@@ -634,114 +560,103 @@ int vub_insert_segments(vub_ctx_t *ctx, const char *id,
     }
   }
 
-  pthread_mutex_lock(&ctx->writer_mutex);
-
   int old_idx = vub_find_writer_idx(ctx, id);
   vub_entry_t *old_entry = old_idx >= 0 ? ctx->entries[old_idx] : NULL;
   int was_update = old_entry != NULL;
   int target_idx = -1;
 
   if (!was_update && ctx->current_count >= ctx->max_entries) {
-    ret = -1; /* full */
+    return -1; /* full */
+  }
+
+  vub_entry_t *entry = vub_arena_alloc(ctx->arena, sizeof(vub_entry_t));
+  char *id_copy = vub_arena_alloc(ctx->arena, strlen(id) + 1);
+  vub_segment_t *segments_copy = vub_arena_alloc(
+      ctx->arena, (size_t)segment_count * sizeof(vub_segment_t));
+
+  if (!entry || !id_copy || !segments_copy) {
+    return -2; /* OOM */
+  }
+
+  strcpy(id_copy, id);
+
+  int s;
+  for (s = 0; s < segment_count; s++) {
+    float *vector_copy =
+        vub_arena_alloc(ctx->arena, (size_t)ctx->dimension * sizeof(float));
+    uint8_t *quantized_vector =
+        vub_arena_alloc(ctx->arena, (size_t)ctx->dimension * sizeof(uint8_t));
+    if (!vector_copy || !quantized_vector) {
+      return -2;
+    }
+    memcpy(vector_copy, segments[s].vector,
+           (size_t)ctx->dimension * sizeof(float));
+
+    int d;
+    for (d = 0; d < ctx->dimension; d++) {
+      float val = vector_copy[d];
+      if (val < -1.0f)
+        val = -1.0f;
+      if (val > 1.0f)
+        val = 1.0f;
+      quantized_vector[d] = (uint8_t)roundf(255.0f * (val + 1.0f) / 2.0f);
+    }
+
+    segments_copy[s] = segments[s];
+    segments_copy[s].vector = vector_copy;
+    segments_copy[s].quantized_vector = quantized_vector;
+    segments_copy[s].coarse_sig = compute_coarse_signature(ctx, vector_copy);
+    segments_copy[s].vector_norm =
+        compute_vector_norm(vector_copy, ctx->dimension);
+    if (segments_copy[s].boost <= 0.0f) {
+      segments_copy[s].boost = 1.0f;
+    }
+  }
+
+  entry->id = id_copy;
+  entry->segments = segments_copy;
+  entry->segment_count = segment_count;
+  entry->events = NULL;
+  entry->event_count = 0;
+  entry->in_hnsw = 0;
+
+  if (metadata && metadata_size > 0) {
+    uint8_t *meta_copy = vub_arena_alloc(ctx->arena, (size_t)metadata_size);
+    if (!meta_copy) {
+      return -2;
+    }
+    memcpy(meta_copy, metadata, (size_t)metadata_size);
+    entry->metadata = meta_copy;
+    entry->metadata_size = metadata_size;
   } else {
-    vub_entry_t *entry = vub_arena_alloc(ctx->arena, sizeof(vub_entry_t));
-    char *id_copy = vub_arena_alloc(ctx->arena, strlen(id) + 1);
-    vub_segment_t *segments_copy = vub_arena_alloc(
-        ctx->arena, (size_t)segment_count * sizeof(vub_segment_t));
+    entry->metadata = NULL;
+    entry->metadata_size = 0;
+  }
 
-    if (!entry || !id_copy || !segments_copy) {
-      ret = -2; /* OOM */
-    } else {
-      strcpy(id_copy, id);
+  if (was_update) {
+    target_idx = old_idx;
+    ctx->entries[target_idx] = entry;
+    ret = 1;
+  } else {
+    target_idx = ctx->current_count++;
+    ctx->entries[target_idx] = entry;
+    vub_id_table_insert(ctx, entry->id, target_idx);
+    ret = 0;
+  }
 
-      int s;
-      for (s = 0; s < segment_count; s++) {
-        float *vector_copy =
-            vub_arena_alloc(ctx->arena, (size_t)ctx->dimension * sizeof(float));
-        uint8_t *quantized_vector = vub_arena_alloc(
-            ctx->arena, (size_t)ctx->dimension * sizeof(uint8_t));
-        if (!vector_copy || !quantized_vector) {
-          ret = -2;
-          break;
-        }
-        memcpy(vector_copy, segments[s].vector,
-               (size_t)ctx->dimension * sizeof(float));
-
-        int d;
-        for (d = 0; d < ctx->dimension; d++) {
-          float val = vector_copy[d];
-          if (val < -1.0f)
-            val = -1.0f;
-          if (val > 1.0f)
-            val = 1.0f;
-          quantized_vector[d] = (uint8_t)roundf(255.0f * (val + 1.0f) / 2.0f);
-        }
-
-        segments_copy[s] = segments[s];
-        segments_copy[s].vector = vector_copy;
-        segments_copy[s].quantized_vector = quantized_vector;
-        segments_copy[s].coarse_sig =
-            compute_coarse_signature(ctx, vector_copy);
-        segments_copy[s].vector_norm =
-            compute_vector_norm(vector_copy, ctx->dimension);
-        if (segments_copy[s].boost <= 0.0f) {
-          segments_copy[s].boost = 1.0f;
-        }
-      }
-
-      if (ret == 0) {
-        entry->id = id_copy;
-        entry->segments = segments_copy;
-        entry->segment_count = segment_count;
-        entry->events = NULL;
-        entry->event_count = 0;
-
-        if (metadata && metadata_size > 0) {
-          uint8_t *meta_copy =
-              vub_arena_alloc(ctx->arena, (size_t)metadata_size);
-          if (meta_copy) {
-            memcpy(meta_copy, metadata, (size_t)metadata_size);
-            entry->metadata = meta_copy;
-            entry->metadata_size = metadata_size;
-          } else {
-            ret = -2;
-          }
-        } else {
-          entry->metadata = NULL;
-          entry->metadata_size = 0;
-        }
-
-        if (ret != 0) {
-          pthread_mutex_unlock(&ctx->writer_mutex);
-          urcu_gc(&ctx->rcu);
-          return ret;
-        }
-
-        if (was_update) {
-          target_idx = old_idx;
-          ctx->entries[target_idx] = entry;
-          ret = 1;
-        } else {
-          target_idx = ctx->current_count++;
-          ctx->entries[target_idx] = entry;
-          vub_id_table_insert(ctx, entry->id, target_idx);
-          ret = 0;
-        }
+  if (!ctx->bulk_loading) {
+    ctx->published_count = ctx->current_count;
+    vub_queue_hnsw_delta(ctx, target_idx, segment_count);
+    if (vub_maybe_compact_hnsw(ctx) != 0) {
+      return -2;
+    }
+    if (was_update && old_entry && old_entry->event_count > 0 &&
+        ctx->inv_snapshot) {
+      if (vub_rebuild_inv_snapshot(ctx) != 0) {
+        return -2;
       }
     }
   }
-
-  if (ret >= 0 && !ctx->bulk_loading &&
-      vub_publish_read_view(ctx, !was_update, target_idx, was_update) != 0) {
-    if (was_update) {
-      ctx->entries[target_idx] = old_entry;
-    } else {
-      vub_delete_internal(ctx, id);
-    }
-    ret = -2;
-  }
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
   return ret;
 }
 
@@ -750,66 +665,39 @@ int vub_delete(vub_ctx_t *ctx, const char *id) {
   if (!ctx || !id || id[0] == '\0') {
     return -2;
   }
-  pthread_mutex_lock(&ctx->writer_mutex);
-  int old_idx = vub_find_writer_idx(ctx, id);
-  vub_entry_t *old_entry = old_idx >= 0 ? ctx->entries[old_idx] : NULL;
-  int ret = vub_delete_internal(ctx, id);
-  if (ret == 0 && !ctx->bulk_loading &&
-      vub_publish_read_view(ctx, 0, -1, 1) != 0) {
-    vub_restore_entry_internal(ctx, old_entry);
-    ret = -2;
-  }
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
-  return ret;
+  return vub_delete_internal(ctx, id);
 }
 
 int vub_begin_bulk_load(vub_ctx_t *ctx) {
-  if (!ctx) {
+  if (!ctx || ctx->bulk_loading) {
     return -1;
   }
-  pthread_mutex_lock(&ctx->writer_mutex);
-  if (ctx->bulk_loading) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
-    return -1;
-  }
+  ctx->published_count = ctx->current_count;
   ctx->bulk_loading = 1;
-  pthread_mutex_unlock(&ctx->writer_mutex);
   return 0;
 }
 
 int vub_end_bulk_load(vub_ctx_t *ctx) {
-  if (!ctx) {
+  if (!ctx || !ctx->bulk_loading) {
     return -1;
   }
-  pthread_mutex_lock(&ctx->writer_mutex);
-  if (!ctx->bulk_loading) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
-    return -1;
+  if (vub_rebuild_hnsw(ctx) != 0 || vub_rebuild_inv_snapshot(ctx) != 0) {
+    return -2;
   }
-  int result = vub_publish_read_view(ctx, 0, -1, 1) == 0 ? 0 : -2;
-  if (result == 0) {
-    ctx->bulk_loading = 0;
-  }
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
-  return result;
+  ctx->published_count = ctx->current_count;
+  ctx->bulk_loading = 0;
+  return 0;
 }
 
-/* rebuild the immutable HNSW base from the current live entries */
+/* rebuild the HNSW base index from the current live entries */
 int vub_compact_index(vub_ctx_t *ctx) {
   if (!ctx) {
     return -1;
   }
-  pthread_mutex_lock(&ctx->writer_mutex);
   if (ctx->bulk_loading) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -3;
   }
-  int result = vub_publish_read_view(ctx, 0, -1, 1) == 0 ? 0 : -2;
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
-  return result;
+  return vub_rebuild_hnsw(ctx) == 0 ? 0 : -2;
 }
 
 /* helper structures for sorting search results */
@@ -940,8 +828,7 @@ static int vub_retain_nearest_candidates(coarse_candidate_t *candidates,
   return retained;
 }
 
-/* thread-local contention-free search context buffers (heap-allocated so
- * pthread_key_t destructor never touches __thread memory) */
+/* thread-local contention-free search context buffers */
 typedef struct {
   temp_score_t *scores;
   coarse_candidate_t *candidates;
@@ -991,7 +878,7 @@ static int vub_scratchpad_ensure(int required) {
       vub_scratchpad_key_status != 0) {
     return -1;
   }
-  if (t_scratchpad && t_scratchpad->capacity >= required) {
+  if (t_scratchpad && required <= t_scratchpad->capacity) {
     return 0;
   }
   if (!t_scratchpad) {
@@ -1086,7 +973,7 @@ static int vub_materialize_results(const vub_ctx_t *ctx,
   for (i = 0; i < count; i++) {
     int entry_idx = scores[i].entry_idx;
     int seg_idx = scores[i].segment_idx;
-    vub_entry_t *entry = vub_entry_at(ctx, entry_idx);
+    vub_entry_t *entry = ctx->entries[entry_idx];
     vub_segment_t *seg = &entry->segments[seg_idx];
 
     if (vub_result_set_identity(&results[i], entry->id, entry->metadata,
@@ -1124,27 +1011,21 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
   }
   vub_record_filter_tag(ctx, filter_tag);
 
-  urcu_read_lock(&ctx->rcu);
-  vub_ctx_t read_ctx;
-  ctx = vub_bind_read_view(ctx, &read_ctx);
-
-  if (ctx->current_count == 0) {
-    urcu_read_unlock(&ctx->rcu);
+  int entry_count = vub_count(ctx);
+  if (entry_count == 0) {
     return 0;
   }
 
   int total_segments = 0;
-  for (i = 0; i < ctx->current_count; i++) {
-    total_segments += vub_entry_at(ctx, i)->segment_count;
+  for (i = 0; i < entry_count; i++) {
+    total_segments += ctx->entries[i]->segment_count;
   }
 
   if (total_segments == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   if (vub_scratchpad_ensure(total_segments) != 0) {
-    urcu_read_unlock(&ctx->rcu);
     return -2;
   }
 
@@ -1155,8 +1036,8 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
   if (total_segments <= candidate_limit) {
     temp_score_t *scores = t_scratchpad->scores;
     int idx = 0;
-    for (i = 0; i < ctx->current_count; i++) {
-      vub_entry_t *entry = vub_entry_at(ctx, i);
+    for (i = 0; i < entry_count; i++) {
+      vub_entry_t *entry = ctx->entries[i];
       for (s = 0; s < entry->segment_count; s++) {
         vub_segment_t *seg = &entry->segments[s];
         if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
@@ -1172,7 +1053,6 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     }
 
     if (idx == 0) {
-      urcu_read_unlock(&ctx->rcu);
       return 0;
     }
 
@@ -1183,8 +1063,8 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     coarse_candidate_t *candidates = t_scratchpad->candidates;
 
     int idx = 0;
-    for (i = 0; i < ctx->current_count; i++) {
-      vub_entry_t *entry = vub_entry_at(ctx, i);
+    for (i = 0; i < entry_count; i++) {
+      vub_entry_t *entry = ctx->entries[i];
       for (s = 0; s < entry->segment_count; s++) {
         vub_segment_t *seg = &entry->segments[s];
         if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
@@ -1199,7 +1079,6 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     }
 
     if (idx == 0) {
-      urcu_read_unlock(&ctx->rcu);
       return 0;
     }
 
@@ -1216,7 +1095,7 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     for (i = 0; i < m; i++) {
       int entry_idx = candidates[i].entry_idx;
       int seg_idx = candidates[i].segment_idx;
-      vub_segment_t *seg = &vub_entry_at(ctx, entry_idx)->segments[seg_idx];
+      vub_segment_t *seg = &ctx->entries[entry_idx]->segments[seg_idx];
       scores[i].entry_idx = entry_idx;
       scores[i].segment_idx = seg_idx;
       float similarity = vub_score_segment(ctx->metric, ctx->dimension,
@@ -1228,7 +1107,6 @@ int vub_query_approx(vub_ctx_t *ctx, const float *query_vector,
     count = vub_materialize_results(ctx, scores, count, results);
   }
 
-  urcu_read_unlock(&ctx->rcu);
   return count;
 }
 
@@ -1264,28 +1142,22 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
   }
   vub_record_filter_tag(ctx, filter_tag);
 
-  urcu_read_lock(&ctx->rcu);
-  vub_ctx_t read_ctx;
-  ctx = vub_bind_read_view(ctx, &read_ctx);
-
-  if (ctx->current_count == 0) {
-    urcu_read_unlock(&ctx->rcu);
+  int entry_count = vub_count(ctx);
+  if (entry_count == 0) {
     return 0;
   }
 
   int total_segments = 0;
   int e;
-  for (e = 0; e < ctx->current_count; e++) {
-    total_segments += vub_entry_at(ctx, e)->segment_count;
+  for (e = 0; e < entry_count; e++) {
+    total_segments += ctx->entries[e]->segment_count;
   }
 
   if (total_segments == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   if (vub_scratchpad_ensure(total_segments) != 0) {
-    urcu_read_unlock(&ctx->rcu);
     return -2;
   }
   temp_score_t *scores = t_scratchpad->scores;
@@ -1296,8 +1168,8 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
   int idx = 0;
   int early_terminated = 0;
 
-  for (e = ctx->current_count - 1; e >= 0; e--) {
-    vub_entry_t *entry = vub_entry_at(ctx, e);
+  for (e = entry_count - 1; e >= 0; e--) {
+    vub_entry_t *entry = ctx->entries[e];
 
     int s;
     for (s = entry->segment_count - 1; s >= 0; s--) {
@@ -1331,14 +1203,11 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
   }
 
   if (idx == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   count = vub_retain_top_scores(scores, idx, top_k, ctx->metric);
   count = vub_materialize_results(ctx, scores, count, results);
-
-  urcu_read_unlock(&ctx->rcu);
   return count;
 }
 
@@ -1365,11 +1234,8 @@ int vub_save(vub_ctx_t *ctx, const char *filepath) {
   }
   snprintf(temp_path, path_len + 32, "%s.tmp.%ld", filepath, (long)getpid());
 
-  pthread_mutex_lock(&ctx->writer_mutex);
-
   f = fopen(temp_path, "wb");
   if (!f) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     free(temp_path);
     return -1;
   }
@@ -1381,7 +1247,7 @@ int vub_save(vub_ctx_t *ctx, const char *filepath) {
   }
 
   for (i = 0; i < ctx->current_count; i++) {
-    vub_entry_t *entry = vub_entry_at(ctx, i);
+    vub_entry_t *entry = ctx->entries[i];
     int id_len = (int)strlen(entry->id);
     if (!vub_write_bytes(f, &id_len, sizeof(id_len)) ||
         !vub_write_bytes(f, entry->id, (size_t)id_len) ||
@@ -1434,7 +1300,6 @@ int vub_save(vub_ctx_t *ctx, const char *filepath) {
   if (rename(temp_path, filepath) != 0) {
     goto save_failed;
   }
-  pthread_mutex_unlock(&ctx->writer_mutex);
   free(temp_path);
   return 0;
 
@@ -1443,7 +1308,6 @@ save_failed:
     fclose(f);
   }
   unlink(temp_path);
-  pthread_mutex_unlock(&ctx->writer_mutex);
   free(temp_path);
   return -2;
 }
@@ -1531,18 +1395,14 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     return -1;
   }
 
-  pthread_mutex_lock(&ctx->writer_mutex);
-
   int fd = open(filepath, O_RDONLY);
   if (fd < 0) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -1;
   }
 
   struct stat st;
   if (fstat(fd, &st) < 0 || st.st_size < (off_t)(3 * sizeof(int))) {
     close(fd);
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -2;
   }
 
@@ -1550,7 +1410,6 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
       mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
   if (map_base == MAP_FAILED) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -3;
   }
 
@@ -1558,7 +1417,6 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   if (!vub_validate_file(map_base, (size_t)st.st_size, ctx->dimension,
                          ctx->max_entries, &metric, &count)) {
     munmap(map_base, (size_t)st.st_size);
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -4;
   }
 
@@ -1580,7 +1438,6 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     free(new_entries);
     free(new_id_table);
     munmap(map_base, (size_t)st.st_size);
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -5;
   }
   int loaded_count = 0;
@@ -1722,6 +1579,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     entry->event_count = event_count;
     entry->metadata = metadata;
     entry->metadata_size = metadata_size;
+    entry->in_hnsw = 0;
 
     new_entries[loaded_count] = entry;
     if (vub_id_table_insert_raw(new_id_table, new_id_cap, NULL, new_entries, id,
@@ -1732,33 +1590,26 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     loaded_count++;
   }
 
-  if (vub_publish_read_view_data(ctx, new_entries, loaded_count,
-                                 (vub_metric_t)metric, 0, -1, 1) != 0) {
-    goto load_failed;
-  }
-
-  vub_arena_t *old_arena = ctx->arena;
+  vub_arena_destroy(ctx->arena);
   ctx->arena = new_arena;
-  new_arena = NULL;
   memset(ctx->entries, 0, (size_t)ctx->max_entries * sizeof(*ctx->entries));
   memcpy(ctx->entries, new_entries,
          (size_t)loaded_count * sizeof(*ctx->entries));
   free(new_entries);
-  new_entries = NULL;
   free(ctx->id_table);
   ctx->id_table = new_id_table;
   ctx->id_table_capacity = new_id_cap;
   ctx->id_table_tombstones = 0;
-  new_id_table = NULL;
   ctx->current_count = loaded_count;
+  ctx->published_count = loaded_count;
   ctx->metric = (vub_metric_t)metric;
   memset(&ctx->hk_sketch, 0, sizeof(ctx->hk_sketch));
-  urcu_retire(&ctx->rcu, old_arena, vub_arena_destroy_callback);
 
   munmap(map_base, (size_t)st.st_size);
 
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
+  if (vub_rebuild_hnsw(ctx) != 0 || vub_rebuild_inv_snapshot(ctx) != 0) {
+    return -5;
+  }
   return 0;
 
 load_failed:
@@ -1766,8 +1617,6 @@ load_failed:
   free(new_entries);
   free(new_id_table);
   munmap(map_base, (size_t)st.st_size);
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
   return load_err;
 }
 
@@ -1776,13 +1625,8 @@ void vub_destroy(vub_ctx_t *ctx) {
   if (!ctx)
     return;
 
-  pthread_mutex_lock(&ctx->writer_mutex);
-
-  vub_read_view_t *active_view =
-      (vub_read_view_t *)urcu_publish_state(&ctx->rcu, NULL);
-  ctx->read_view = NULL;
-  urcu_synchronize(&ctx->rcu);
-  vub_read_view_free(active_view);
+  vub_hnsw_index_free(ctx->hnsw_index);
+  vub_inv_snapshot_free(ctx->inv_snapshot);
 
   int j;
   for (j = 0; j < 32; j++) {
@@ -1790,21 +1634,17 @@ void vub_destroy(vub_ctx_t *ctx) {
   }
   free(ctx->projection_vectors);
 
+  free(ctx->hnsw_delta_queued);
+  free(ctx->hnsw_delta_entries);
   free(ctx->id_table);
   free(ctx->entries);
   free(ctx->storage_file);
   vub_arena_destroy(ctx->arena);
 
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  pthread_mutex_destroy(&ctx->writer_mutex);
-  urcu_unregister_thread(&ctx->rcu);
-  urcu_destroy(&ctx->rcu);
-
   vub_scratchpad_thread_cleanup();
   vub_hnsw_thread_cleanup();
 
   shk_free(ctx->tag_popularity_sketch);
-  pthread_mutex_destroy(&ctx->shk_mutex);
   free(ctx);
 }
 
@@ -1824,65 +1664,58 @@ int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
     }
   }
 
-  pthread_mutex_lock(&ctx->writer_mutex);
-
   int old_idx = vub_find_writer_idx(ctx, id);
   vub_entry_t *old_entry = old_idx >= 0 ? ctx->entries[old_idx] : NULL;
   int was_update = old_entry != NULL;
   int target_idx = -1;
 
   if (!was_update && ctx->current_count >= ctx->max_entries) {
-    ret = -1; /* full */
+    return -1; /* full */
+  }
+
+  vub_entry_t *entry = vub_arena_alloc(ctx->arena, sizeof(vub_entry_t));
+  char *id_copy = vub_arena_alloc(ctx->arena, strlen(id) + 1);
+  vub_seq_event_t *events_copy = vub_arena_alloc(
+      ctx->arena, (size_t)event_count * sizeof(vub_seq_event_t));
+
+  if (!entry || !id_copy || !events_copy) {
+    return -2; /* OOM */
+  }
+
+  strcpy(id_copy, id);
+  memcpy(events_copy, events, (size_t)event_count * sizeof(vub_seq_event_t));
+
+  entry->id = id_copy;
+  entry->segments = NULL;
+  entry->segment_count = 0;
+  entry->events = events_copy;
+  entry->event_count = event_count;
+  entry->metadata = NULL;
+  entry->metadata_size = 0;
+  entry->in_hnsw = 1; /* 0 segments, nothing to scan in HNSW delta */
+
+  if (was_update) {
+    target_idx = old_idx;
+    ctx->entries[target_idx] = entry;
+    ret = 1;
   } else {
-    vub_entry_t *entry = vub_arena_alloc(ctx->arena, sizeof(vub_entry_t));
-    char *id_copy = vub_arena_alloc(ctx->arena, strlen(id) + 1);
-    vub_seq_event_t *events_copy = vub_arena_alloc(
-        ctx->arena, (size_t)event_count * sizeof(vub_seq_event_t));
-
-    if (!entry || !id_copy || !events_copy) {
-      ret = -2; /* OOM */
-    } else {
-      strcpy(id_copy, id);
-      memcpy(events_copy, events,
-             (size_t)event_count * sizeof(vub_seq_event_t));
-
-      entry->id = id_copy;
-      entry->segments = NULL;
-      entry->segment_count = 0;
-      entry->events = events_copy;
-      entry->event_count = event_count;
-      entry->metadata = NULL;
-      entry->metadata_size = 0;
-
-      if (was_update) {
-        target_idx = old_idx;
-        ctx->entries[target_idx] = entry;
-        ret = 1;
-      } else {
-        target_idx = ctx->current_count++;
-        ctx->entries[target_idx] = entry;
-        vub_id_table_insert(ctx, entry->id, target_idx);
-        ret = 0;
-      }
-
-      int e;
-      for (e = 0; e < event_count; e++) {
-        (void)hk_update(&ctx->hk_sketch, events_copy[e].feature_hash);
-      }
-    }
+    target_idx = ctx->current_count++;
+    ctx->entries[target_idx] = entry;
+    vub_id_table_insert(ctx, entry->id, target_idx);
+    ret = 0;
   }
 
-  if (ret >= 0 && !ctx->bulk_loading &&
-      vub_publish_read_view(ctx, !was_update, target_idx, was_update) != 0) {
-    if (was_update) {
-      ctx->entries[target_idx] = old_entry;
-    } else {
-      vub_delete_internal(ctx, id);
-    }
-    ret = -2;
+  int e;
+  for (e = 0; e < event_count; e++) {
+    (void)hk_update(&ctx->hk_sketch, events_copy[e].feature_hash);
   }
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
+
+  if (!ctx->bulk_loading) {
+    ctx->published_count = ctx->current_count;
+    if (vub_rebuild_inv_snapshot(ctx) != 0) {
+      return -2;
+    }
+  }
   return ret;
 }
 
@@ -2014,13 +1847,8 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
     }
   }
 
-  urcu_read_lock(&ctx->rcu);
-  vub_ctx_t read_ctx;
-  ctx = vub_bind_read_view(ctx, &read_ctx);
-
-  if (ctx->current_count == 0 || !ctx->inv_snapshot ||
+  if (vub_count(ctx) == 0 || !ctx->inv_snapshot ||
       ctx->inv_snapshot->posting_count == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
@@ -2029,7 +1857,6 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
   local_bin_match_t *matches =
       malloc((size_t)matches_capacity * sizeof(local_bin_match_t));
   if (!matches) {
-    urcu_read_unlock(&ctx->rcu);
     return -2;
   }
   match_table_init_slots(matches, matches_capacity);
@@ -2050,7 +1877,6 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
           match_table_insert(&matches, &matches_capacity, &matches_count,
                              posting->entry_idx, (int)bin_value) != 0) {
         free(matches);
-        urcu_read_unlock(&ctx->rcu);
         return -2;
       }
     }
@@ -2070,7 +1896,7 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
     count = (matches_count < top_k) ? matches_count : top_k;
     int m;
     for (m = 0; m < count; m++) {
-      vub_entry_t *match_entry = vub_entry_at(ctx, matches[m].entry_idx);
+      vub_entry_t *match_entry = ctx->entries[matches[m].entry_idx];
       if (!match_entry ||
           vub_result_set_identity(&results[m], match_entry->id,
                                   match_entry->metadata,
@@ -2091,7 +1917,6 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
   }
 
   free(matches);
-  urcu_read_unlock(&ctx->rcu);
   return count;
 }
 
@@ -2111,18 +1936,15 @@ int vub_append_segment(vub_ctx_t *ctx, const char *id,
       !isfinite(segment->boost)) {
     return -3;
   }
-  pthread_mutex_lock(&ctx->writer_mutex);
 
   int entry_idx = vub_find_writer_idx(ctx, id);
   if (entry_idx < 0) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return vub_insert_segments(ctx, id, segment, 1, NULL, 0);
   }
   vub_entry_t *entry = ctx->entries[entry_idx];
 
   if (entry->segment_count == INT_MAX ||
       (size_t)(entry->segment_count + 1) > SIZE_MAX / sizeof(vub_segment_t)) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -3;
   }
 
@@ -2130,7 +1952,6 @@ int vub_append_segment(vub_ctx_t *ctx, const char *id,
   vub_segment_t *new_segs =
       vub_arena_alloc(ctx->arena, (size_t)new_count * sizeof(vub_segment_t));
   if (!new_segs) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -2;
   }
 
@@ -2144,7 +1965,6 @@ int vub_append_segment(vub_ctx_t *ctx, const char *id,
   uint8_t *quant_copy =
       vub_arena_alloc(ctx->arena, (size_t)ctx->dimension * sizeof(uint8_t));
   if (!vector_copy || !quant_copy) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -2;
   }
   memcpy(vector_copy, segment->vector, (size_t)ctx->dimension * sizeof(float));
@@ -2173,7 +1993,6 @@ int vub_append_segment(vub_ctx_t *ctx, const char *id,
 
   vub_entry_t *replacement = vub_arena_alloc(ctx->arena, sizeof(*replacement));
   if (!replacement) {
-    pthread_mutex_unlock(&ctx->writer_mutex);
     return -2;
   }
   memset(replacement, 0, sizeof(*replacement));
@@ -2184,17 +2003,17 @@ int vub_append_segment(vub_ctx_t *ctx, const char *id,
   replacement->event_count = entry->event_count;
   replacement->metadata = entry->metadata;
   replacement->metadata_size = entry->metadata_size;
+  replacement->in_hnsw = 0;
 
   ctx->entries[entry_idx] = replacement;
 
-  if (!ctx->bulk_loading && vub_publish_read_view(ctx, 0, entry_idx, 1) != 0) {
-    ctx->entries[entry_idx] = entry;
-    pthread_mutex_unlock(&ctx->writer_mutex);
-    return -2;
+  if (!ctx->bulk_loading) {
+    ctx->published_count = ctx->current_count;
+    vub_queue_hnsw_delta(ctx, entry_idx, new_count);
+    if (vub_maybe_compact_hnsw(ctx) != 0) {
+      return -2;
+    }
   }
-
-  pthread_mutex_unlock(&ctx->writer_mutex);
-  urcu_gc(&ctx->rcu);
   return 0;
 }
 
@@ -2220,8 +2039,6 @@ typedef struct {
 typedef struct {
   vub_ctx_t *owner;
   vub_metric_t metric;
-  vub_entry_block_t **entry_blocks;
-  int entry_block_count;
   vub_graph_node_t *nodes;
   int node_count;
   uint16_t *neighbor_counts;
@@ -2254,22 +2071,12 @@ static float vub_hnsw_vectors_score(vub_hnsw_graph_t *graph, const float *left,
 
 static const float *vub_hnsw_node_vector(vub_hnsw_graph_t *graph, int node) {
   vub_graph_node_t *metadata = &graph->nodes[node];
-  int block = metadata->entry_idx / VUB_ENTRY_BLOCK_SIZE;
-  int offset = metadata->entry_idx % VUB_ENTRY_BLOCK_SIZE;
-  return graph->entry_blocks[block]
-      ->entries[offset]
-      ->segments[metadata->segment_idx]
-      .vector;
+  return metadata->entry->segments[metadata->segment_idx].vector;
 }
 
 static float vub_hnsw_node_norm(vub_hnsw_graph_t *graph, int node) {
   vub_graph_node_t *metadata = &graph->nodes[node];
-  int block = metadata->entry_idx / VUB_ENTRY_BLOCK_SIZE;
-  int offset = metadata->entry_idx % VUB_ENTRY_BLOCK_SIZE;
-  return graph->entry_blocks[block]
-      ->entries[offset]
-      ->segments[metadata->segment_idx]
-      .vector_norm;
+  return metadata->entry->segments[metadata->segment_idx].vector_norm;
 }
 
 static float vub_hnsw_node_score(vub_hnsw_graph_t *graph,
@@ -2642,14 +2449,15 @@ static int vub_hnsw_add_link(vub_hnsw_graph_t *graph, int from, int to,
   return 1;
 }
 
-static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, int entry_idx,
-                             int segment_idx, int ef_construction,
-                             int *entry_point, int *max_level,
-                             size_t *layer_slots,
+static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, const vub_entry_t *entry,
+                             int entry_idx, int segment_idx,
+                             int ef_construction, int *entry_point,
+                             int *max_level, size_t *layer_slots,
                              vub_hnsw_workspace_t *workspace) {
   int node = graph->node_count;
   int level = vub_hnsw_level(node, graph->m);
-  graph->nodes[node] = (vub_graph_node_t){.entry_idx = entry_idx,
+  graph->nodes[node] = (vub_graph_node_t){.entry = entry,
+                                          .entry_idx = entry_idx,
                                           .segment_idx = segment_idx,
                                           .level = level,
                                           .layer_offset = *layer_slots};
@@ -2737,26 +2545,8 @@ static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, int entry_idx,
   return 0;
 }
 
-static void vub_entry_block_retain(vub_entry_block_t *block) {
-  if (block) {
-    block->references++;
-  }
-}
-
-static void vub_entry_block_release(vub_entry_block_t *block) {
-  if (block && --block->references == 0) {
-    free(block);
-  }
-}
-
-static void vub_hnsw_index_retain(vub_hnsw_index_t *index) {
-  if (index) {
-    index->references++;
-  }
-}
-
-static void vub_hnsw_index_release(vub_hnsw_index_t *index) {
-  if (!index || --index->references != 0) {
+static void vub_hnsw_index_free(vub_hnsw_index_t *index) {
+  if (!index) {
     return;
   }
   free(index->nodes);
@@ -2805,25 +2595,8 @@ static void vub_tag_posting_range(const vub_hnsw_index_t *index,
   *count = low - *first;
 }
 
-static vub_entry_t *vub_view_entry_at(const vub_read_view_t *view, int index) {
-  if (!view || index < 0 || index >= view->current_count) {
-    return NULL;
-  }
-  int block = index / VUB_ENTRY_BLOCK_SIZE;
-  int offset = index % VUB_ENTRY_BLOCK_SIZE;
-  return block < view->entry_block_count && view->entry_blocks[block]
-             ? view->entry_blocks[block]->entries[offset]
-             : NULL;
-}
-
-static void vub_inv_snapshot_retain(vub_inv_snapshot_t *snapshot) {
-  if (snapshot) {
-    snapshot->references++;
-  }
-}
-
-static void vub_inv_snapshot_release(vub_inv_snapshot_t *snapshot) {
-  if (!snapshot || --snapshot->references != 0) {
+static void vub_inv_snapshot_free(vub_inv_snapshot_t *snapshot) {
+  if (!snapshot) {
     return;
   }
   free(snapshot->postings);
@@ -2842,194 +2615,138 @@ static int vub_seq_posting_compare(const void *left, const void *right) {
   return (a->timestamp > b->timestamp) - (a->timestamp < b->timestamp);
 }
 
-static vub_inv_snapshot_t *vub_inv_snapshot_build(vub_ctx_t *ctx,
-                                                  const vub_read_view_t *view,
-                                                  int entry_count) {
+static int vub_rebuild_inv_snapshot(vub_ctx_t *ctx) {
   vub_inv_snapshot_t *snapshot = calloc(1, sizeof(*snapshot));
   if (!snapshot) {
-    return NULL;
+    return -1;
   }
-  snapshot->references = 1;
 
   size_t total_events = 0;
   int e, event_idx;
-  for (e = 0; e < entry_count; e++) {
-    vub_entry_t *entry = vub_view_entry_at(view, e);
+  for (e = 0; e < ctx->current_count; e++) {
+    vub_entry_t *entry = ctx->entries[e];
     if (entry && entry->event_count > 0) {
       if ((size_t)entry->event_count > SIZE_MAX - total_events ||
           total_events + (size_t)entry->event_count > (size_t)INT_MAX) {
         free(snapshot);
-        return NULL;
+        return -1;
       }
       total_events += (size_t)entry->event_count;
     }
   }
-  if (total_events == 0) {
-    return snapshot;
-  }
-  if (total_events > SIZE_MAX / sizeof(*snapshot->postings)) {
-    free(snapshot);
-    return NULL;
-  }
-  snapshot->postings = malloc(total_events * sizeof(*snapshot->postings));
-  if (!snapshot->postings) {
-    free(snapshot);
-    return NULL;
-  }
-
-  hk_t frequency_sketch;
-  memset(&frequency_sketch, 0, sizeof(frequency_sketch));
-  int count = 0;
-  for (e = 0; e < entry_count; e++) {
-    vub_entry_t *entry = vub_view_entry_at(view, e);
-    for (event_idx = 0; event_idx < entry->event_count; event_idx++) {
-      vub_seq_event_t *event = &entry->events[event_idx];
-      if (hk_update(&frequency_sketch, event->feature_hash) <=
-          (uint32_t)ctx->max_hash_frequency) {
-        snapshot->postings[count++] =
-            (vub_seq_posting_t){.feature_hash = event->feature_hash,
-                                .entry_idx = e,
-                                .timestamp = event->timestamp};
-      }
-    }
-  }
-  snapshot->posting_count = count;
-  if (count > 1) {
-    qsort(snapshot->postings, (size_t)count, sizeof(*snapshot->postings),
-          vub_seq_posting_compare);
-  }
-  return snapshot;
-}
-
-static void vub_read_view_free(void *ptr) {
-  vub_read_view_t *view = (vub_read_view_t *)ptr;
-  if (!view) {
-    return;
-  }
-  vub_inv_snapshot_release(view->inv_snapshot);
-  int block;
-  for (block = 0; block < view->entry_block_count; block++) {
-    vub_entry_block_release(view->entry_blocks[block]);
-  }
-  free(view->entry_blocks);
-  vub_hnsw_index_release(view->hnsw_index);
-  free(view);
-}
-
-static int vub_read_view_build_entries(vub_read_view_t *view,
-                                       vub_read_view_t *active,
-                                       vub_entry_t **entries, int entry_count,
-                                       int reuse_unchanged_blocks,
-                                       int changed_idx) {
-  int block_count =
-      (entry_count + VUB_ENTRY_BLOCK_SIZE - 1) / VUB_ENTRY_BLOCK_SIZE;
-  view->entry_block_count = block_count;
-  if (block_count == 0) {
-    return 0;
-  }
-  view->entry_blocks = calloc((size_t)block_count, sizeof(*view->entry_blocks));
-  if (!view->entry_blocks) {
-    return -1;
-  }
-
-  int changed_block = reuse_unchanged_blocks && changed_idx >= 0
-                          ? changed_idx / VUB_ENTRY_BLOCK_SIZE
-                          : -1;
-  int block;
-  for (block = 0; block < block_count; block++) {
-    if (reuse_unchanged_blocks && active && block != changed_block &&
-        block < active->entry_block_count) {
-      view->entry_blocks[block] = active->entry_blocks[block];
-      vub_entry_block_retain(view->entry_blocks[block]);
-      continue;
-    }
-    vub_entry_block_t *copy = calloc(1, sizeof(*copy));
-    if (!copy) {
+  if (total_events > 0) {
+    if (total_events > SIZE_MAX / sizeof(*snapshot->postings)) {
+      free(snapshot);
       return -1;
     }
-    copy->references = 1;
-    int first = block * VUB_ENTRY_BLOCK_SIZE;
-    int count = entry_count - first;
-    if (count > VUB_ENTRY_BLOCK_SIZE) {
-      count = VUB_ENTRY_BLOCK_SIZE;
+    snapshot->postings = malloc(total_events * sizeof(*snapshot->postings));
+    if (!snapshot->postings) {
+      free(snapshot);
+      return -1;
     }
-    memcpy(copy->entries, entries + first,
-           (size_t)count * sizeof(*copy->entries));
-    view->entry_blocks[block] = copy;
+
+    hk_t frequency_sketch;
+    memset(&frequency_sketch, 0, sizeof(frequency_sketch));
+    int count = 0;
+    for (e = 0; e < ctx->current_count; e++) {
+      vub_entry_t *entry = ctx->entries[e];
+      for (event_idx = 0; event_idx < entry->event_count; event_idx++) {
+        vub_seq_event_t *event = &entry->events[event_idx];
+        if (hk_update(&frequency_sketch, event->feature_hash) <=
+            (uint32_t)ctx->max_hash_frequency) {
+          snapshot->postings[count++] =
+              (vub_seq_posting_t){.feature_hash = event->feature_hash,
+                                  .entry_idx = e,
+                                  .timestamp = event->timestamp};
+        }
+      }
+    }
+    snapshot->posting_count = count;
+    if (count > 1) {
+      qsort(snapshot->postings, (size_t)count, sizeof(*snapshot->postings),
+            vub_seq_posting_compare);
+    }
   }
+
+  vub_inv_snapshot_free(ctx->inv_snapshot);
+  ctx->inv_snapshot = snapshot;
   return 0;
 }
 
-static vub_hnsw_index_t *vub_hnsw_index_build(vub_ctx_t *ctx,
-                                              vub_read_view_t *view,
-                                              vub_metric_t metric) {
+static int vub_rebuild_hnsw(vub_ctx_t *ctx) {
   int hnsw_m0 = ctx->hnsw_m * 2;
   size_t total_nodes = 0;
   size_t total_layer_slots = 0;
   int e, s;
-  for (e = 0; e < view->current_count; e++) {
-    vub_entry_t *entry = vub_view_entry_at(view, e);
+  for (e = 0; e < ctx->current_count; e++) {
+    vub_entry_t *entry = ctx->entries[e];
     if (!entry || entry->segment_count < 0 ||
         total_nodes > (size_t)INT_MAX - (size_t)entry->segment_count) {
-      return NULL;
+      return -1;
     }
     for (s = 0; s < entry->segment_count; s++) {
       int level = vub_hnsw_level((int)total_nodes, ctx->hnsw_m);
       if (total_layer_slots > SIZE_MAX - (size_t)level - 1) {
-        return NULL;
+        return -1;
       }
       total_layer_slots += (size_t)level + 1;
       total_nodes++;
     }
   }
 
+  if (total_nodes == 0) {
+    vub_hnsw_index_free(ctx->hnsw_index);
+    ctx->hnsw_index = NULL;
+    ctx->hnsw_delta_nodes = 0;
+    ctx->hnsw_delta_entry_count = 0;
+    memset(ctx->hnsw_delta_queued, 0,
+           (size_t)ctx->max_entries * sizeof(*ctx->hnsw_delta_queued));
+    for (e = 0; e < ctx->current_count; e++) {
+      ctx->entries[e]->in_hnsw = 1;
+    }
+    return 0;
+  }
+
   vub_hnsw_index_t *index = calloc(1, sizeof(*index));
   if (!index) {
-    return NULL;
+    return -1;
   }
-  index->references = 1;
   index->entry_point = -1;
   index->max_level = -1;
-  index->indexed_entries = view->current_count;
   index->node_capacity = (int)total_nodes;
-  if (total_nodes > 0) {
-    if (total_nodes > SIZE_MAX / sizeof(*index->nodes) ||
-        total_nodes > SIZE_MAX / sizeof(*index->tag_postings) ||
-        total_layer_slots > SIZE_MAX / sizeof(*index->neighbor_counts) ||
-        total_layer_slots >
-            SIZE_MAX / (size_t)hnsw_m0 / sizeof(*index->neighbors) ||
-        total_layer_slots > SIZE_MAX / (size_t)hnsw_m0 /
-                                sizeof(*index->build_neighbor_scores)) {
-      vub_hnsw_index_release(index);
-      return NULL;
-    }
-    index->nodes = malloc(total_nodes * sizeof(*index->nodes));
-    index->tag_postings = malloc(total_nodes * sizeof(*index->tag_postings));
-    index->neighbor_counts =
-        calloc(total_layer_slots, sizeof(*index->neighbor_counts));
-    index->neighbors =
-        malloc(total_layer_slots * (size_t)hnsw_m0 * sizeof(*index->neighbors));
-    index->build_neighbor_scores =
-        malloc(total_layer_slots * (size_t)hnsw_m0 *
-               sizeof(*index->build_neighbor_scores));
-    if (!index->nodes || !index->tag_postings || !index->neighbor_counts ||
-        !index->neighbors || !index->build_neighbor_scores) {
-      vub_hnsw_index_release(index);
-      return NULL;
-    }
+  if (total_nodes > SIZE_MAX / sizeof(*index->nodes) ||
+      total_nodes > SIZE_MAX / sizeof(*index->tag_postings) ||
+      total_layer_slots > SIZE_MAX / sizeof(*index->neighbor_counts) ||
+      total_layer_slots >
+          SIZE_MAX / (size_t)hnsw_m0 / sizeof(*index->neighbors) ||
+      total_layer_slots >
+          SIZE_MAX / (size_t)hnsw_m0 / sizeof(*index->build_neighbor_scores)) {
+    vub_hnsw_index_free(index);
+    return -1;
+  }
+  index->nodes = malloc(total_nodes * sizeof(*index->nodes));
+  index->tag_postings = malloc(total_nodes * sizeof(*index->tag_postings));
+  index->neighbor_counts =
+      calloc(total_layer_slots, sizeof(*index->neighbor_counts));
+  index->neighbors =
+      malloc(total_layer_slots * (size_t)hnsw_m0 * sizeof(*index->neighbors));
+  index->build_neighbor_scores = malloc(total_layer_slots * (size_t)hnsw_m0 *
+                                        sizeof(*index->build_neighbor_scores));
+  if (!index->nodes || !index->tag_postings || !index->neighbor_counts ||
+      !index->neighbors || !index->build_neighbor_scores) {
+    vub_hnsw_index_free(index);
+    return -1;
   }
 
   vub_hnsw_workspace_t workspace;
   if (total_nodes > 1 &&
       vub_hnsw_workspace_init(&workspace, ctx->hnsw_ef_construction, hnsw_m0,
                               ctx->hnsw_ef_construction) != 0) {
-    vub_hnsw_index_release(index);
-    return NULL;
+    vub_hnsw_index_free(index);
+    return -1;
   }
   vub_hnsw_graph_t graph = {.owner = ctx,
-                            .metric = metric,
-                            .entry_blocks = view->entry_blocks,
-                            .entry_block_count = view->entry_block_count,
+                            .metric = ctx->metric,
                             .nodes = index->nodes,
                             .node_count = 0,
                             .neighbor_counts = index->neighbor_counts,
@@ -3039,20 +2756,23 @@ static vub_hnsw_index_t *vub_hnsw_index_build(vub_ctx_t *ctx,
                             .m0 = hnsw_m0};
   size_t layer_slots = 0;
   int tag_posting_count = 0;
-  for (e = 0; e < view->current_count; e++) {
-    vub_entry_t *entry = vub_view_entry_at(view, e);
+  for (e = 0; e < ctx->current_count; e++) {
+    vub_entry_t *entry = ctx->entries[e];
     for (s = 0; s < entry->segment_count; s++) {
-      if (vub_hnsw_add_node(&graph, e, s, ctx->hnsw_ef_construction,
+      if (vub_hnsw_add_node(&graph, entry, e, s, ctx->hnsw_ef_construction,
                             &index->entry_point, &index->max_level,
                             &layer_slots, &workspace) != 0) {
         if (total_nodes > 1) {
           vub_hnsw_workspace_destroy(&workspace);
         }
-        vub_hnsw_index_release(index);
-        return NULL;
+        vub_hnsw_index_free(index);
+        return -1;
       }
-      index->tag_postings[tag_posting_count++] = (vub_tag_posting_t){
-          .tag = entry->segments[s].tag, .entry_idx = e, .segment_idx = s};
+      index->tag_postings[tag_posting_count++] =
+          (vub_tag_posting_t){.entry = entry,
+                              .tag = entry->segments[s].tag,
+                              .entry_idx = e,
+                              .segment_idx = s};
     }
   }
   if (total_nodes > 1) {
@@ -3067,134 +2787,17 @@ static vub_hnsw_index_t *vub_hnsw_index_build(vub_ctx_t *ctx,
   }
   free(index->build_neighbor_scores);
   index->build_neighbor_scores = NULL;
-  return index;
-}
 
-static vub_read_view_t *
-vub_read_view_build(vub_ctx_t *ctx, vub_entry_t **entries, int entry_count,
-                    vub_metric_t metric, int append_only, int changed_idx,
-                    int force_compact) {
-  vub_read_view_t *view = calloc(1, sizeof(*view));
-  if (!view) {
-    return NULL;
-  }
-  view->current_count = entry_count;
-  view->metric = metric;
-  vub_read_view_t *active = ctx->read_view;
-  int valid_append = append_only && active &&
-                     entry_count == active->current_count + 1 &&
-                     active->metric == metric;
-  int valid_inplace_replace =
-      !append_only && active && changed_idx >= 0 && changed_idx < entry_count &&
-      entry_count == active->current_count && active->metric == metric;
-  int reuse_blocks = valid_append || valid_inplace_replace;
-  int effective_changed_idx = valid_append
-                                  ? entry_count - 1
-                                  : (valid_inplace_replace ? changed_idx : -1);
-
-  if (vub_read_view_build_entries(view, active, entries, entry_count,
-                                  reuse_blocks, effective_changed_idx) != 0) {
-    vub_read_view_free(view);
-    return NULL;
-  }
-
-  view->hnsw_m = ctx->hnsw_m;
-  view->hnsw_ef_construction = ctx->hnsw_ef_construction;
-  view->hnsw_ef_search = ctx->hnsw_ef_search;
-  int added_nodes =
-      valid_append ? vub_view_entry_at(view, entry_count - 1)->segment_count
-                   : 0;
-  int compatible_index =
-      valid_append && active->hnsw_m == ctx->hnsw_m &&
-      active->hnsw_ef_construction == ctx->hnsw_ef_construction;
-  int delta_nodes =
-      compatible_index ? active->hnsw_delta_nodes + added_nodes : added_nodes;
-  int active_graph_nodes = (compatible_index && active->hnsw_index)
-                               ? active->hnsw_index->node_count
-                               : 0;
-  int compaction_threshold = ctx->hnsw_delta_limit;
-  if (compatible_index && active_graph_nodes / 4 > compaction_threshold) {
-    compaction_threshold = active_graph_nodes / 4;
-  }
-  int compaction_cap = ctx->hnsw_delta_limit <= INT_MAX / 8
-                           ? ctx->hnsw_delta_limit * 8
-                           : INT_MAX;
-  if (compaction_threshold > compaction_cap) {
-    compaction_threshold = compaction_cap;
-  }
-  int should_compact =
-      force_compact || !valid_append || delta_nodes >= compaction_threshold;
-  if (!should_compact && compatible_index) {
-    vub_hnsw_index_retain(active->hnsw_index);
-    view->hnsw_index = active->hnsw_index;
-    view->hnsw_indexed_entries = active->hnsw_indexed_entries;
-    view->hnsw_delta_nodes = delta_nodes;
-  } else if (entry_count > 0 && should_compact) {
-    vub_hnsw_index_t *index = vub_hnsw_index_build(ctx, view, metric);
-    if (!index) {
-      vub_read_view_free(view);
-      return NULL;
-    }
-    view->hnsw_index = index;
-    view->hnsw_indexed_entries = entry_count;
-    view->hnsw_delta_nodes = 0;
-  } else {
-    view->hnsw_index = NULL;
-    view->hnsw_indexed_entries = 0;
-    view->hnsw_delta_nodes = delta_nodes;
-  }
-
-  vub_entry_t *changed_entry =
-      effective_changed_idx >= 0
-          ? vub_view_entry_at(view, effective_changed_idx)
-          : NULL;
-  vub_entry_t *old_changed_entry =
-      (valid_inplace_replace && active)
-          ? vub_view_entry_at(active, effective_changed_idx)
-          : NULL;
-  int can_reuse_inv =
-      active && active->inv_snapshot &&
-      ((valid_append && changed_entry && changed_entry->event_count == 0) ||
-       (valid_inplace_replace && changed_entry &&
-        changed_entry->event_count == 0 && old_changed_entry &&
-        old_changed_entry->event_count == 0));
-
-  if (can_reuse_inv) {
-    view->inv_snapshot = active->inv_snapshot;
-    vub_inv_snapshot_retain(view->inv_snapshot);
-  } else {
-    view->inv_snapshot = vub_inv_snapshot_build(ctx, view, entry_count);
-    if (!view->inv_snapshot) {
-      vub_read_view_free(view);
-      return NULL;
-    }
-  }
-  return view;
-}
-
-static int vub_publish_read_view_data(vub_ctx_t *ctx, vub_entry_t **entries,
-                                      int entry_count, vub_metric_t metric,
-                                      int append_only, int changed_idx,
-                                      int force_compact) {
-  vub_read_view_t *view =
-      vub_read_view_build(ctx, entries, entry_count, metric, append_only,
-                          changed_idx, force_compact);
-  if (!view) {
-    return -1;
-  }
-  vub_read_view_t *old = (vub_read_view_t *)urcu_publish_state(&ctx->rcu, view);
-  ctx->read_view = view;
-  if (old) {
-    urcu_retire(&ctx->rcu, old, vub_read_view_free);
+  vub_hnsw_index_free(ctx->hnsw_index);
+  ctx->hnsw_index = index;
+  ctx->hnsw_delta_nodes = 0;
+  ctx->hnsw_delta_entry_count = 0;
+  memset(ctx->hnsw_delta_queued, 0,
+         (size_t)ctx->max_entries * sizeof(*ctx->hnsw_delta_queued));
+  for (e = 0; e < ctx->current_count; e++) {
+    ctx->entries[e]->in_hnsw = 1;
   }
   return 0;
-}
-
-static int vub_publish_read_view(vub_ctx_t *ctx, int append_only,
-                                 int changed_idx, int force_compact) {
-  return vub_publish_read_view_data(ctx, ctx->entries, ctx->current_count,
-                                    ctx->metric, append_only, changed_idx,
-                                    force_compact);
 }
 
 static __thread vub_hnsw_workspace_t *t_hnsw_workspace = NULL;
@@ -3290,9 +2893,10 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
   }
   vub_record_filter_tag(ctx, filter_tag);
 
-  urcu_read_lock(&ctx->rcu);
-  vub_ctx_t read_ctx;
-  ctx = vub_bind_read_view(ctx, &read_ctx);
+  int entry_count = vub_count(ctx);
+  if (entry_count == 0) {
+    return 0;
+  }
 
   vub_hnsw_index_t *hnsw_index = ctx->hnsw_index;
   int graph_nodes_count = hnsw_index ? hnsw_index->node_count : 0;
@@ -3330,14 +2934,11 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
       vub_hnsw_query_workspace_ensure(workspace_ef, ctx->hnsw_m * 2,
                                       score_capacity + ctx->hnsw_delta_nodes) !=
           0) {
-    urcu_read_unlock(&ctx->rcu);
     return -2;
   }
   vub_hnsw_graph_t graph = {
       .owner = ctx,
       .metric = ctx->metric,
-      .entry_blocks = ctx->entry_blocks,
-      .entry_block_count = ctx->entry_block_count,
       .nodes = graph_nodes,
       .node_count = graph_nodes_count,
       .neighbor_counts = hnsw_index ? hnsw_index->neighbor_counts : NULL,
@@ -3367,14 +2968,18 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
   int idx = 0;
   for (i = 0; i < candidate_count; i++) {
     int node = t_hnsw_workspace->candidates[i].node;
-    vub_segment_t *seg = &vub_entry_at(ctx, graph_nodes[node].entry_idx)
-                              ->segments[graph_nodes[node].segment_idx];
+    vub_graph_node_t *gnode = &graph_nodes[node];
+    if (gnode->entry_idx < 0 || gnode->entry_idx >= entry_count ||
+        ctx->entries[gnode->entry_idx] != gnode->entry) {
+      continue;
+    }
+    const vub_segment_t *seg = &gnode->entry->segments[gnode->segment_idx];
     if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
       continue;
     }
     float sim = t_hnsw_workspace->candidates[i].score;
-    scores[idx].entry_idx = graph_nodes[node].entry_idx;
-    scores[idx].segment_idx = graph_nodes[node].segment_idx;
+    scores[idx].entry_idx = gnode->entry_idx;
+    scores[idx].segment_idx = gnode->segment_idx;
     scores[idx].score = sim * seg->boost;
     idx++;
   }
@@ -3383,8 +2988,12 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
     for (i = 0; i < filtered_count; i++) {
       vub_tag_posting_t *posting =
           &hnsw_index->tag_postings[filtered_first + i];
-      vub_segment_t *seg = &vub_entry_at(ctx, posting->entry_idx)
-                                ->segments[posting->segment_idx];
+      if (posting->entry_idx < 0 || posting->entry_idx >= entry_count ||
+          ctx->entries[posting->entry_idx] != posting->entry) {
+        continue;
+      }
+      const vub_segment_t *seg =
+          &posting->entry->segments[posting->segment_idx];
       scores[idx].entry_idx = posting->entry_idx;
       scores[idx].segment_idx = posting->segment_idx;
       scores[idx].score =
@@ -3396,32 +3005,56 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
   }
 
   int e, s;
-  for (e = ctx->hnsw_indexed_entries; e < ctx->current_count; e++) {
-    vub_entry_t *entry = vub_entry_at(ctx, e);
-    for (s = 0; s < entry->segment_count; s++) {
-      vub_segment_t *seg = &entry->segments[s];
-      if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
+  if (!hnsw_index) {
+    for (e = 0; e < entry_count; e++) {
+      vub_entry_t *entry = ctx->entries[e];
+      for (s = 0; s < entry->segment_count; s++) {
+        vub_segment_t *seg = &entry->segments[s];
+        if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
+          continue;
+        }
+        scores[idx].entry_idx = e;
+        scores[idx].segment_idx = s;
+        scores[idx].score =
+            vub_hnsw_vectors_score(&graph, query_vector, query_norm,
+                                   seg->vector, seg->vector_norm) *
+            seg->boost;
+        idx++;
+      }
+    }
+  } else {
+    int d;
+    for (d = 0; d < ctx->hnsw_delta_entry_count; d++) {
+      e = ctx->hnsw_delta_entries[d];
+      if (e < 0 || e >= entry_count) {
         continue;
       }
-      scores[idx].entry_idx = e;
-      scores[idx].segment_idx = s;
-      scores[idx].score =
-          vub_hnsw_vectors_score(&graph, query_vector, query_norm, seg->vector,
-                                 seg->vector_norm) *
-          seg->boost;
-      idx++;
+      vub_entry_t *entry = ctx->entries[e];
+      if (!entry || entry->in_hnsw) {
+        continue;
+      }
+      for (s = 0; s < entry->segment_count; s++) {
+        vub_segment_t *seg = &entry->segments[s];
+        if (filter_tag && strcmp(seg->tag, filter_tag) != 0) {
+          continue;
+        }
+        scores[idx].entry_idx = e;
+        scores[idx].segment_idx = s;
+        scores[idx].score =
+            vub_hnsw_vectors_score(&graph, query_vector, query_norm,
+                                   seg->vector, seg->vector_norm) *
+            seg->boost;
+        idx++;
+      }
     }
   }
 
   if (idx == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   count = vub_retain_top_scores(scores, idx, top_k, ctx->metric);
   count = vub_materialize_results(ctx, scores, count, results);
-
-  urcu_read_unlock(&ctx->rcu);
   return count;
 }
 
@@ -3451,28 +3084,22 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
   }
   vub_record_filter_tag(ctx, filter_tag);
 
-  urcu_read_lock(&ctx->rcu);
-  vub_ctx_t read_ctx;
-  ctx = vub_bind_read_view(ctx, &read_ctx);
-
-  if (ctx->current_count == 0) {
-    urcu_read_unlock(&ctx->rcu);
+  int entry_count = vub_count(ctx);
+  if (entry_count == 0) {
     return 0;
   }
 
   int total_segments = 0;
   int e;
-  for (e = 0; e < ctx->current_count; e++) {
-    total_segments += vub_entry_at(ctx, e)->segment_count;
+  for (e = 0; e < entry_count; e++) {
+    total_segments += ctx->entries[e]->segment_count;
   }
 
   if (total_segments == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   if (vub_scratchpad_ensure(total_segments) != 0) {
-    urcu_read_unlock(&ctx->rcu);
     return -2;
   }
   temp_score_t *scores = t_scratchpad->scores;
@@ -3481,8 +3108,8 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
                          : 0.0f;
 
   int idx = 0;
-  for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = vub_entry_at(ctx, e);
+  for (e = 0; e < entry_count; e++) {
+    vub_entry_t *entry = ctx->entries[e];
 
     int s;
     for (s = 0; s < entry->segment_count; s++) {
@@ -3520,19 +3147,15 @@ int vub_query_sq8(vub_ctx_t *ctx, const float *query_vector,
   }
 
   if (idx == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   count = vub_retain_top_scores(scores, idx, top_k, ctx->metric);
   count = vub_materialize_results(ctx, scores, count, results);
-
-  urcu_read_unlock(&ctx->rcu);
   return count;
 }
 
-/* query segments that overlap with a specific time range in the captured
- * immutable view */
+/* query segments that overlap with a specific time range */
 int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
                     float end_time, const char *filter_tag, int top_k,
                     vub_query_result_t *results) {
@@ -3547,21 +3170,16 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
   }
   vub_record_filter_tag(ctx, filter_tag);
 
-  urcu_read_lock(&ctx->rcu);
-  vub_ctx_t read_ctx;
-  ctx = vub_bind_read_view(ctx, &read_ctx);
-
+  int entry_count = vub_count(ctx);
   int total_segments = 0;
   int e, s;
-  for (e = 0; e < ctx->current_count; e++) {
-    total_segments += vub_entry_at(ctx, e)->segment_count;
+  for (e = 0; e < entry_count; e++) {
+    total_segments += ctx->entries[e]->segment_count;
   }
   if (total_segments == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
   if (vub_scratchpad_ensure(total_segments) != 0) {
-    urcu_read_unlock(&ctx->rcu);
     return -2;
   }
 
@@ -3570,8 +3188,8 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
                          ? compute_vector_norm(query_vector, ctx->dimension)
                          : 0.0f;
   int idx = 0;
-  for (e = 0; e < ctx->current_count; e++) {
-    vub_entry_t *entry = vub_entry_at(ctx, e);
+  for (e = 0; e < entry_count; e++) {
+    vub_entry_t *entry = ctx->entries[e];
     for (s = 0; s < entry->segment_count; s++) {
       vub_segment_t *seg = &entry->segments[s];
       if (seg->start_time <= end_time && seg->end_time >= start_time) {
@@ -3589,14 +3207,11 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
   }
 
   if (idx == 0) {
-    urcu_read_unlock(&ctx->rcu);
     return 0;
   }
 
   int count = vub_retain_top_scores(scores, idx, top_k, ctx->metric);
   count = vub_materialize_results(ctx, scores, count, results);
-
-  urcu_read_unlock(&ctx->rcu);
   return count;
 }
 
@@ -3632,7 +3247,8 @@ int vub_get_popular_tags(vub_ctx_t *ctx, char (*out_tags)[160],
     return 0;
   }
 
-  pthread_mutex_lock(&ctx->shk_mutex);
+  while (__atomic_exchange_n(&ctx->shk_busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
+  }
 
   shk_t *sketch = ctx->tag_popularity_sketch;
   uint32_t size = sketch->heap.size;
@@ -3651,7 +3267,7 @@ int vub_get_popular_tags(vub_ctx_t *ctx, char (*out_tags)[160],
     out_counts[i] = sorted[i].count;
   }
 
-  pthread_mutex_unlock(&ctx->shk_mutex);
+  __atomic_store_n(&ctx->shk_busy, 0U, __ATOMIC_RELEASE);
 
   return (int)limit;
 }

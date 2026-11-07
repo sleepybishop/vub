@@ -1,4 +1,3 @@
-#include "cmsgpack.h"
 #include "vex.h"
 #include "vub_engine.h"
 #include <math.h>
@@ -7,7 +6,7 @@
 #include <string.h>
 
 int main(void) {
-  printf("1..18\n");
+  printf("1..19\n");
 
   vub_config_t config = {.dimension = 128,
                          .max_entries = 1000,
@@ -47,7 +46,7 @@ int main(void) {
                             .end_line = 2,
                             .end_col = 10}};
 
-  /* msgpack map: {"author": "DeepMind", "year": 2026} */
+  /* binary metadata payload */
   uint8_t meta_bytes[] = {0x82, 0xa6, 'a', 'u', 't',  'h',  'o', 'r', 0xa8,
                           'D',  'e',  'e', 'p', 'M',  'i',  'n', 'd', 0xa4,
                           'y',  'e',  'a', 'r', 0xcd, 0x07, 0xea};
@@ -276,37 +275,61 @@ int main(void) {
     }
   }
 
-  /* verify cmsgpack arena allocator */
+  /* verify multi-line text location and C code block location extraction */
   {
-    cmsgpack_arena_t *arena = cmsgpack_arena_create(4096);
-    if (arena) {
-      cmsgpack_use_arena(arena);
-      cmsgpack *root = cmsgpack_create_map();
-      cmsgpack_add_string_to_map(root, "name", "deepv");
-      cmsgpack_add_number_to_map(root, "version", 2.0);
-
-      cmsgpack *name_item = cmsgpack_get_map_item(root, "name");
-      cmsgpack *ver_item = cmsgpack_get_map_item(root, "version");
-
-      double ver_val = 0.0;
-      if (ver_item) {
-        ver_val = (ver_item->type == CMSGPACK_INT) ? (double)ver_item->valueint
-                                                   : ver_item->valuedouble;
+    FILE *tf = fopen("temp_loc_test.txt", "w");
+    int loc_ok = 0;
+    if (tf) {
+      fprintf(tf, "Deep learning and neural networks are subfields of "
+                  "artificial intelligence.\n"
+                  "They are used for natural language processing and computer "
+                  "vision.\n");
+      fclose(tf);
+      vex_segment_t lsegs[8];
+      memset(lsegs, 0, sizeof(lsegs));
+      int lcount = vex_parse_text("temp_loc_test.txt", 128, lsegs, 8);
+      if (lcount >= 2 && lsegs[0].start_line == 1 && lsegs[1].start_line == 2) {
+        loc_ok = 1;
       }
-
-      if (name_item && strcmp(name_item->valuestring, "deepv") == 0 &&
-          ver_item && ver_val == 2.0) {
-        printf("ok 14 - cmsgpack arena allocator allocates and retrieves "
-               "successfully\n");
-      } else {
-        printf("not ok 14 - cmsgpack arena allocator retrieved wrong values\n");
+      int i;
+      for (i = 0; i < lcount; i++) {
+        free(lsegs[i].vector);
       }
-
-      cmsgpack_use_arena(NULL);
-      cmsgpack_arena_destroy(arena);
-    } else {
-      printf("not ok 14 - cmsgpack_arena_create failed\n");
+      remove("temp_loc_test.txt");
     }
+    printf("%s 14 - vex_parse_text extracts line and byte offsets across "
+           "sentences\n",
+           loc_ok ? "ok" : "not ok");
+  }
+
+  /* verify C code function block line range extraction */
+  {
+    FILE *cf = fopen("temp_code_test.c", "w");
+    int code_ok = 0;
+    if (cf) {
+      fprintf(cf, "int add_numbers(int a, int b) {\n"
+                  "    int result = a + b;\n"
+                  "    return result;\n"
+                  "}\n\n"
+                  "void greet_user(void) {\n"
+                  "    printf(\"hello developer\\n\");\n"
+                  "}\n");
+      fclose(cf);
+      vex_segment_t csegs[8];
+      memset(csegs, 0, sizeof(csegs));
+      int ccount = vex_parse_code("temp_code_test.c", 128, csegs, 8);
+      if (ccount == 2 && csegs[0].start_line == 1 && csegs[0].end_line == 4 &&
+          csegs[1].start_line == 6 && csegs[1].end_line == 8) {
+        code_ok = 1;
+      }
+      int i;
+      for (i = 0; i < ccount; i++) {
+        free(csegs[i].vector);
+      }
+      remove("temp_code_test.c");
+    }
+    printf("%s 15 - vex_parse_code extracts function block line spans\n",
+           code_ok ? "ok" : "not ok");
   }
 
   /* verify overlap-constrained range queries */
@@ -321,10 +344,10 @@ int main(void) {
     int count = vub_query_range(ctx, q_vec, 0.0f, 10.0f, NULL, 5, r_results);
     if (count > 0 && r_results[0].id &&
         strcmp(r_results[0].id, "doc_ported") == 0) {
-      printf("ok 15 - vub_query_range returns the matching overlapping "
+      printf("ok 16 - vub_query_range returns the matching overlapping "
              "segment\n");
     } else {
-      printf("not ok 15 - vub_query_range failed: count=%d\n", count);
+      printf("not ok 16 - vub_query_range failed: count=%d\n", count);
     }
     for (i = 0; i < count; i++) {
       vub_query_result_free(&r_results[i]);
@@ -366,10 +389,10 @@ int main(void) {
           vub_match_sequence(hk_ctx, &ev2, 1, 1.0f, 5, s_results);
 
       if (match_count1 == 3 && match_count2 > 0) {
-        printf("ok 16 - HeavyKeeper correctly prunes high-frequency noise "
+        printf("ok 17 - HeavyKeeper correctly prunes high-frequency noise "
                "hashes\n");
       } else {
-        printf("not ok 16 - HeavyKeeper failed: match_count1=%d (expected 3), "
+        printf("not ok 17 - HeavyKeeper failed: match_count1=%d (expected 3), "
                "match_count2=%d (expected >0)\n",
                match_count1, match_count2);
       }
@@ -380,7 +403,7 @@ int main(void) {
 
       vub_destroy(hk_ctx);
     } else {
-      printf("not ok 16 - vub_init failed for HeavyKeeper context\n");
+      printf("not ok 17 - vub_init failed for HeavyKeeper context\n");
     }
   }
 
@@ -425,10 +448,10 @@ int main(void) {
 
     if (found_title >= 0 && found_body >= 0 && found_title < found_body &&
         counts[found_title] > counts[found_body]) {
-      printf("ok 17 - Sliding HeavyKeeper correctly tracks and sorts tag query "
+      printf("ok 18 - Sliding HeavyKeeper correctly tracks and sorts tag query "
              "popularity\n");
     } else {
-      printf("not ok 17 - Sliding HeavyKeeper failed: pop_count=%d, "
+      printf("not ok 18 - Sliding HeavyKeeper failed: pop_count=%d, "
              "found_title=%d, found_body=%d\n",
              pop_count, found_title, found_body);
     }
@@ -439,7 +462,7 @@ int main(void) {
     vex_segment_t *obj_segs = calloc(100, sizeof(vex_segment_t));
     int obj_count = vex_parse_code_object("vub_engine.o", 128, obj_segs, 100);
     if (obj_count > 0) {
-      printf("ok 18 - vex_parse_code_object successfully parsed object file: "
+      printf("ok 19 - vex_parse_code_object successfully parsed object file: "
              "%d segments\n",
              obj_count);
       int i;
@@ -447,7 +470,7 @@ int main(void) {
         free(obj_segs[i].vector);
       }
     } else {
-      printf("not ok 18 - vex_parse_code_object failed to parse: %d\n",
+      printf("not ok 19 - vex_parse_code_object failed to parse: %d\n",
              obj_count);
     }
     free(obj_segs);

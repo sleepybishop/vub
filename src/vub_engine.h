@@ -3,9 +3,7 @@
 
 #include "hk.h"
 #include "shk.h"
-#include "urcu.h"
 #include "vub_arena.h"
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,62 +69,61 @@ typedef struct vub_entry {
   /* user-defined metadata payload */
   uint8_t *metadata;
   int metadata_size;
+
+  /* 1 when indexed at its current entry_idx in hnsw_index */
+  int in_hnsw;
 } vub_entry_t;
 
-/* HNSW node metadata; layer adjacency is stored contiguously by the owning
- * immutable read view starting at layer_offset */
+/* HNSW node metadata */
 typedef struct {
+  const vub_entry_t *entry;
   int entry_idx;
   int segment_idx;
   int level;
   size_t layer_offset;
 } vub_graph_node_t;
 
-struct vub_read_view;
-struct vub_entry_block;
 struct vub_hnsw_index;
 struct vub_inv_snapshot;
 struct vub_id_slot;
 
-/* database context */
+/* database context (lock-free concurrent reads, caller-synced writes) */
 typedef struct {
   int dimension;
   int max_entries;
   int current_count;
+  int published_count;
   vub_metric_t metric;
   char *storage_file;
   vub_entry_t **entries;
   vub_arena_t *arena;
 
-  /* writer-side open-addressed hash table mapping id -> entry_idx */
+  /* open-addressed hash table mapping id -> entry_idx */
   struct vub_id_slot *id_table;
   size_t id_table_capacity;
   size_t id_table_tombstones;
 
-  urcu_t rcu;
-  pthread_mutex_t writer_mutex;
-  int bulk_loading; /* writer batches remain private until end_bulk_load */
-  struct vub_read_view *read_view;       /* published immutable state */
-  struct vub_entry_block **entry_blocks; /* bound immutable entry directory */
-  int entry_block_count;
-  struct vub_hnsw_index *hnsw_index;     /* bound immutable base generation */
-  struct vub_inv_snapshot *inv_snapshot; /* bound immutable sequence postings */
+  int bulk_loading;
+  struct vub_hnsw_index *hnsw_index;
+  struct vub_inv_snapshot *inv_snapshot;
 
   float **projection_vectors;
 
-  /* HNSW configuration and bound read-view state */
+  /* HNSW configuration and delta tracking */
   int hnsw_m;
   int hnsw_ef_construction;
   int hnsw_ef_search;
   int hnsw_delta_limit;
-  int hnsw_indexed_entries;
   int hnsw_delta_nodes;
+  int *hnsw_delta_entries;
+  uint8_t *hnsw_delta_queued;
+  int hnsw_delta_entry_count;
 
   hk_t hk_sketch;         /* heavykeeper table for frequency estimation */
   int max_hash_frequency; /* threshold for heavykeeper noise pruning */
 
   shk_t *tag_popularity_sketch; /* sliding heavykeeper for tag popularity */
-  pthread_mutex_t shk_mutex;    /* mutex for sliding heavykeeper updates */
+  uint32_t shk_busy;            /* atomic trylock for lock-free reader tags */
 } vub_ctx_t;
 
 /* query result with detailed matching location */

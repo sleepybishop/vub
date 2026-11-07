@@ -45,6 +45,7 @@ typedef struct {
   int top_k;
   int total_segments;
   double range_fraction;
+  pthread_rwlock_t *rwlock;
   int recall_hits;
   int failures;
 } query_thread_arg_t;
@@ -55,6 +56,7 @@ typedef struct {
   int entries;
   int dimension;
   double *latencies;
+  pthread_rwlock_t *rwlock;
   int failures;
 } writer_thread_arg_t;
 
@@ -178,7 +180,13 @@ static void *query_thread_main(void *opaque) {
   for (i = 0; i < arg->query_count; i++) {
     int global_index = arg->query_offset + i;
     double start = monotonic_seconds();
+    if (arg->rwlock) {
+      pthread_rwlock_rdlock(arg->rwlock);
+    }
     int count = execute_query(arg, global_index, results);
+    if (arg->rwlock) {
+      pthread_rwlock_unlock(arg->rwlock);
+    }
     double end = monotonic_seconds();
     arg->latencies[global_index] = (end - start) * 1e6;
     if (count < 0) {
@@ -225,12 +233,11 @@ static bench_stats_t summarize(double *latencies, int count, double wall_start,
   return stats;
 }
 
-static bench_stats_t run_query_benchmark(vub_ctx_t *ctx, bench_kind_t kind,
-                                         const float *queries,
-                                         int *expected_ids, int query_count,
-                                         int dimension, int top_k,
-                                         int thread_count, int total_segments,
-                                         double range_fraction) {
+static bench_stats_t
+run_query_benchmark(vub_ctx_t *ctx, bench_kind_t kind, const float *queries,
+                    int *expected_ids, int query_count, int dimension,
+                    int top_k, int thread_count, int total_segments,
+                    double range_fraction, pthread_rwlock_t *rwlock) {
   bench_stats_t stats = {.failures = 1};
   pthread_t *threads = calloc((size_t)thread_count, sizeof(*threads));
   query_thread_arg_t *args = calloc((size_t)thread_count, sizeof(*args));
@@ -262,7 +269,8 @@ static bench_stats_t run_query_benchmark(vub_ctx_t *ctx, bench_kind_t kind,
                                    .dimension = dimension,
                                    .top_k = top_k,
                                    .total_segments = total_segments,
-                                   .range_fraction = range_fraction};
+                                   .range_fraction = range_fraction,
+                                   .rwlock = rwlock};
     offset += count;
     if (pthread_create(&threads[t], NULL, query_thread_main, &args[t]) != 0) {
       break;
@@ -314,7 +322,13 @@ static void *writer_thread_main(void *opaque) {
     char id[64];
     snprintf(id, sizeof(id), "doc_%d", i % arg->entries);
     double start = monotonic_seconds();
+    if (arg->rwlock) {
+      pthread_rwlock_wrlock(arg->rwlock);
+    }
     int result = vub_insert_segments(arg->ctx, id, &segment, 1, NULL, 0);
+    if (arg->rwlock) {
+      pthread_rwlock_unlock(arg->rwlock);
+    }
     arg->latencies[i] = (monotonic_seconds() - start) * 1e6;
     if (result != 1) {
       arg->failures++;
@@ -357,23 +371,27 @@ static bench_stats_t run_mixed_benchmark(vub_ctx_t *ctx, const float *queries,
     *writer_stats = (bench_stats_t){.failures = 1};
     return (bench_stats_t){.failures = 1};
   }
+  pthread_rwlock_t rwlock = PTHREAD_RWLOCK_INITIALIZER;
   writer_thread_arg_t writer = {.ctx = ctx,
                                 .writes = writes,
                                 .entries = entries,
                                 .dimension = dimension,
-                                .latencies = write_latencies};
+                                .latencies = write_latencies,
+                                .rwlock = &rwlock};
   pthread_t writer_thread;
   double writer_wall_start = monotonic_seconds();
   double writer_cpu_start = process_cpu_seconds();
   if (pthread_create(&writer_thread, NULL, writer_thread_main, &writer) != 0) {
+    pthread_rwlock_destroy(&rwlock);
     free(write_latencies);
     *writer_stats = (bench_stats_t){.failures = 1};
     return (bench_stats_t){.failures = 1};
   }
   bench_stats_t reads = run_query_benchmark(
       ctx, BENCH_MIXED_APPROX, queries, expected_ids, query_count, dimension,
-      top_k, thread_count, total_segments, 0.0);
+      top_k, thread_count, total_segments, 0.0, &rwlock);
   pthread_join(writer_thread, NULL);
+  pthread_rwlock_destroy(&rwlock);
   *writer_stats = summarize(write_latencies, writes, writer_wall_start,
                             writer_cpu_start, writer.failures, 0, 0);
   free(write_latencies);
@@ -597,7 +615,7 @@ int main(int argc, char **argv) {
     }
     bench_stats_t stats = run_query_benchmark(
         ctx, query_cases[i].kind, queries, expected_ids, operations, dimension,
-        top_k, threads, total_segments, 0.0);
+        top_k, threads, total_segments, 0.0, NULL);
     print_result(query_cases[i].name, &stats, operations, threads, top_k);
   }
 
@@ -605,7 +623,7 @@ int main(int argc, char **argv) {
   for (i = 0; i < 4; i++) {
     bench_stats_t stats = run_query_benchmark(
         ctx, BENCH_HNSW, queries, expected_ids, operations, dimension, top_k,
-        threads, total_segments, (double)hnsw_search_widths[i]);
+        threads, total_segments, (double)hnsw_search_widths[i], NULL);
     char scenario[64];
     snprintf(scenario, sizeof(scenario), "hnsw_ef_%d", hnsw_search_widths[i]);
     print_result(scenario, &stats, operations, threads, hnsw_search_widths[i]);
@@ -616,7 +634,7 @@ int main(int argc, char **argv) {
     for (i = 0; i < 4; i++) {
       bench_stats_t stats = run_query_benchmark(
           ctx, BENCH_RANGE, queries, expected_ids, operations, dimension, top_k,
-          threads, total_segments, range_fractions[i]);
+          threads, total_segments, range_fractions[i], NULL);
       char scenario[64];
       snprintf(scenario, sizeof(scenario), "range_%.3f", range_fractions[i]);
       print_result(scenario, &stats, operations, threads, range_fractions[i]);

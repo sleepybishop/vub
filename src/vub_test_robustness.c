@@ -96,18 +96,19 @@ int main(void) {
   check(vub_query(ctx, vector, long_tag, 1, &result) == 0,
         "handles an overlong popularity tag without overflowing");
 
-  /* verify >64 sequential reader threads reclaim RCU reader slots */
-  int rcu_ok = 1;
+  /* verify >64 sequential reader threads clean up thread-local workspaces */
+  int tls_ok = 1;
   int t;
   for (t = 0; t < 80; t++) {
     pthread_t th;
     if (pthread_create(&th, NULL, short_lived_reader, ctx) != 0) {
-      rcu_ok = 0;
+      tls_ok = 0;
       break;
     }
     pthread_join(th, NULL);
   }
-  check(rcu_ok, "reclaims RCU reader slots across >64 exited threads");
+  check(tls_ok,
+        "cleans up thread-local workspaces across >64 exited reader threads");
 
   /* verify Euclidean vub_query_recent early termination with positive threshold
    */
