@@ -42,28 +42,8 @@ static void free_segments(vex_segment_t *segments, int count) {
   memset(segments, 0, 8 * sizeof(*segments));
 }
 
-static int query_tag(vub_ctx_t *ctx, const char *tag) {
-  float vector[2] = {1.0f, 0.0f};
-  vub_query_result_t result = {0};
-  int count = vub_query(ctx, vector, tag, 1, &result);
-  vub_query_results_free(&result, count);
-  return count >= 0;
-}
-
-static int popularity(vub_ctx_t *ctx, const char *tag) {
-  char tags[10][160];
-  uint32_t counts[10];
-  int count = vub_get_popular_tags(ctx, tags, counts, 10);
-  for (int i = 0; i < count; i++) {
-    if (strcmp(tags[i], tag) == 0) {
-      return (int)counts[i];
-    }
-  }
-  return 0;
-}
-
 int main(void) {
-  printf("1..20\n");
+  printf("1..22\n");
   char directory[] = "/tmp/vub-support-XXXXXX";
   if (!mkdtemp(directory)) {
     fprintf(stderr, "cannot create support test directory\n");
@@ -220,38 +200,52 @@ int main(void) {
         "AST and LLVM compiler failures return errors instead of partial data");
   free_segments(segments, llvm_error);
 
-  vub_config_t config = {
-      .dimension = 2, .max_entries = 4, .metric = VUB_METRIC_COSINE};
-  vub_ctx_t *ctx = vub_init(&config);
-  float vector[2] = {1.0f, 0.0f};
-  vub_segment_t segment = {.vector = vector, .boost = 1.0f};
-  okay = ctx && vub_insert_segments(ctx, "doc", &segment, 1, NULL, 0) == 0;
-  if (okay) {
-    /* these four tags each occupy one row of new-tag's default SHK buckets;
-     * age them near expiration, then replace them through ordinary queries */
-    const char *old_tags[] = {"old-0-72", "old-1-551", "old-2-839",
-                              "old-3-1153"};
-    for (int i = 0; i < 4; i++) {
-      okay &= query_tag(ctx, old_tags[i]);
-    }
-    for (int i = 0; i < 914; i++) {
-      okay &= query_tag(ctx, "filler-0");
-    }
-    okay &= query_tag(ctx, "new-tag") && popularity(ctx, "new-tag") == 1;
-    for (int i = 0; i < 102; i++) {
-      okay &= query_tag(ctx, "filler-0");
-    }
-  }
-  check(okay && popularity(ctx, "new-tag") == 1,
-        "colliding replacement tags retain fresh counts across an old expiry");
-  if (ctx) {
-    for (int i = 0; i < 1024; i++) {
-      okay &= query_tag(ctx, "filler-0");
+  /* verify unmatched closing brace clamping and comment column tracking */
+  const char *comment_src = "}\n/*c*/int f(void) {return 1;}\n";
+  okay = write_text(code_path, comment_src);
+  count = vex_parse_code(code_path, 128, segments, 8);
+  check(okay && count == 1 && segments[0].start_line == 2 &&
+            segments[0].start_col == 18 && segments[0].end_line == 2 &&
+            segments[0].end_col == 28,
+        "code parser clamps stray braces and tracks inline comment columns");
+  free_segments(segments, count);
+
+  /* verify LLVM IR function boundaries and non-SSA opcode extraction */
+  okay =
+      write_text(code_path, "const char *eq_str = \"k=v\";\n"
+                            "void store_only(int *p) { *p = 7; }\n"
+                            "int load_add(const int *p) { return *p + 1; }\n");
+  count = vex_parse_code_llvm(code_path, 128, segments, 8);
+  int store_nonzero = 0;
+  if (count == 2) {
+    for (int i = 0; i < 128; i++) {
+      if (segments[0].vector[i] > 0.0f) {
+        store_nonzero = 1;
+        break;
+      }
     }
   }
-  check(okay && popularity(ctx, "new-tag") == 0,
-        "replacement popularity still expires after the complete window");
-  vub_destroy(ctx);
+  check(okay && count == 2 && store_nonzero &&
+            memcmp(segments[0].vector, segments[1].vector, sizeof(expected)) !=
+                0,
+        "LLVM parser isolates store-only functions from trailing IR metadata");
+  free_segments(segments, count);
+
+  /* verify vex_parse_code_object fails cleanly on corrupt/non-object input */
+  okay = write_text(text_path, "not an ELF or Mach-O object file\n");
+  int obj_err = vex_parse_code_object(text_path, 128, segments, 8);
+  check(okay && obj_err < 0,
+        "object parser returns an error on non-object input");
+
+  /* verify VEX argument validation across all entry points */
+  check(vex_parse_text(NULL, 128, segments, 8) == -1 &&
+            vex_parse_text(text_path, 0, segments, 8) == -1 &&
+            vex_parse_code(text_path, 128, NULL, 8) == -1 &&
+            vex_parse_code_ast(text_path, 128, segments, 0) == -1 &&
+            vex_parse_code_llvm(NULL, 128, segments, 8) == -1 &&
+            vex_parse_code_object(text_path, -4, segments, 8) == -1,
+        "all VEX parsers reject NULL pointers and non-positive bounds");
+
   unlink(text_path);
   unlink(code_path);
   unlink(cpp_path);

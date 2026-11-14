@@ -12,12 +12,11 @@
 
 typedef enum {
   BENCH_EXACT,
-  BENCH_APPROX,
   BENCH_RECENT,
   BENCH_HNSW,
   BENCH_SQ8,
   BENCH_RANGE,
-  BENCH_MIXED_APPROX
+  BENCH_MIXED_HNSW
 } bench_kind_t;
 
 typedef struct {
@@ -138,16 +137,14 @@ static int execute_query(query_thread_arg_t *arg, int global_index,
   switch (arg->kind) {
   case BENCH_EXACT:
     return vub_query_exact(arg->ctx, query, NULL, arg->top_k, results);
-  case BENCH_APPROX:
-    return vub_query_approx(arg->ctx, query, NULL, arg->top_k, 100, results);
   case BENCH_RECENT:
     return vub_query_recent(arg->ctx, query, NULL, arg->top_k, 2.0f, results);
   case BENCH_HNSW:
-    return vub_query_hnsw_ef(arg->ctx, query, NULL, arg->top_k,
-                             arg->range_fraction > 0.0
-                                 ? (int)arg->range_fraction
-                                 : arg->ctx->hnsw_ef_search,
-                             results);
+    if (arg->range_fraction > 0.0) {
+      return vub_query_hnsw_ef(arg->ctx, query, NULL, arg->top_k,
+                               (int)arg->range_fraction, results);
+    }
+    return vub_query_hnsw(arg->ctx, query, NULL, arg->top_k, results);
   case BENCH_SQ8:
     return vub_query_sq8(arg->ctx, query, NULL, arg->top_k, results);
   case BENCH_RANGE: {
@@ -163,8 +160,8 @@ static int execute_query(query_thread_arg_t *arg, int global_index,
     return vub_query_range(arg->ctx, query, (float)start,
                            (float)(start + width), NULL, arg->top_k, results);
   }
-  case BENCH_MIXED_APPROX:
-    return vub_query_approx(arg->ctx, query, NULL, arg->top_k, 100, results);
+  case BENCH_MIXED_HNSW:
+    return vub_query_hnsw(arg->ctx, query, NULL, arg->top_k, results);
   }
   return -1;
 }
@@ -195,7 +192,7 @@ static void *query_thread_main(void *opaque) {
     }
     if (count > 0) {
       int result_id = result_doc_number(results[0].id);
-      if (arg->kind != BENCH_RANGE && arg->kind != BENCH_MIXED_APPROX &&
+      if (arg->kind != BENCH_RANGE && arg->kind != BENCH_MIXED_HNSW &&
           result_id == arg->expected_ids[global_index]) {
         arg->recall_hits++;
       }
@@ -286,7 +283,7 @@ run_query_benchmark(vub_ctx_t *ctx, bench_kind_t kind, const float *queries,
   }
   stats =
       summarize(latencies, query_count, wall_start, cpu_start, failures,
-                recall_hits, kind != BENCH_RANGE && kind != BENCH_MIXED_APPROX);
+                recall_hits, kind != BENCH_RANGE && kind != BENCH_MIXED_HNSW);
   free(threads);
   free(args);
   free(latencies);
@@ -388,7 +385,7 @@ static bench_stats_t run_mixed_benchmark(vub_ctx_t *ctx, const float *queries,
     return (bench_stats_t){.failures = 1};
   }
   bench_stats_t reads = run_query_benchmark(
-      ctx, BENCH_MIXED_APPROX, queries, expected_ids, query_count, dimension,
+      ctx, BENCH_MIXED_HNSW, queries, expected_ids, query_count, dimension,
       top_k, thread_count, total_segments, 0.0, &rwlock);
   pthread_join(writer_thread, NULL);
   pthread_rwlock_destroy(&rwlock);
@@ -441,24 +438,10 @@ static void compute_ground_truth(vub_ctx_t *ctx, const float *queries,
   int q;
   for (q = 0; q < query_count; q++) {
     const float *query = queries + (size_t)q * (size_t)dimension;
-    float best_score = -INFINITY;
-    int best_entry = -1;
-    int e, s, d;
-    for (e = 0; e < ctx->current_count; e++) {
-      for (s = 0; s < ctx->entries[e]->segment_count; s++) {
-        vub_segment_t *segment = &ctx->entries[e]->segments[s];
-        float score = 0.0f;
-        for (d = 0; d < dimension; d++) {
-          score += query[d] * segment->vector[d];
-        }
-        score *= segment->boost;
-        if (score > best_score) {
-          best_score = score;
-          best_entry = e;
-        }
-      }
-    }
-    expected_ids[q] = best_entry;
+    vub_query_result_t res = {0};
+    int count = vub_query_exact(ctx, query, NULL, 1, &res);
+    expected_ids[q] = count > 0 ? result_doc_number(res.id) : -1;
+    vub_query_results_free(&res, count);
   }
 }
 
@@ -633,7 +616,6 @@ int main(int argc, char **argv) {
     bench_kind_t kind;
     const char *name;
   } query_cases[] = {{BENCH_EXACT, "exact"},
-                     {BENCH_APPROX, "coarse_lsh"},
                      {BENCH_RECENT, "recent_exhaustive"},
                      {BENCH_SQ8, "sq8"}};
   int case_count = (int)(sizeof(query_cases) / sizeof(query_cases[0]));

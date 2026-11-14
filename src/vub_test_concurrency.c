@@ -19,13 +19,13 @@ static void *reader_main(void *opaque) {
   thread_arg_t *arg = (thread_arg_t *)opaque;
   int i;
   for (i = 0; i < READER_ITERATIONS; i++) {
+    const char *tag = (i & 2) ? "tag_a" : NULL;
     if (arg->rwlock) {
       pthread_rwlock_rdlock(arg->rwlock);
     }
     vub_query_result_t result = {0};
-    int count = (i & 1)
-                    ? vub_query_hnsw(arg->ctx, arg->vector, NULL, 1, &result)
-                    : vub_query(arg->ctx, arg->vector, NULL, 1, &result);
+    int count = (i & 1) ? vub_query_hnsw(arg->ctx, arg->vector, tag, 1, &result)
+                        : vub_query(arg->ctx, arg->vector, tag, 1, &result);
     if (arg->rwlock) {
       pthread_rwlock_unlock(arg->rwlock);
     }
@@ -45,7 +45,8 @@ static void *writer_main(void *opaque) {
   for (i = 0; i < WRITER_ITERATIONS; i++) {
     uint8_t metadata[sizeof(i)];
     memcpy(metadata, &i, sizeof(i));
-    vub_segment_t segment = {.vector = (float *)arg->vector, .boost = 1.0f};
+    vub_segment_t segment = {
+        .vector = (float *)arg->vector, .boost = 1.0f, .tag = "tag_a"};
     pthread_rwlock_wrlock(arg->rwlock);
     int rc = vub_insert_segments(arg->ctx, "shared", &segment, 1, metadata,
                                  (int)sizeof(metadata));
@@ -72,12 +73,12 @@ int main(void) {
 
   float vector[16] = {0};
   vector[0] = 1.0f;
-  vub_segment_t segment = {.vector = vector, .boost = 1.0f};
+  vub_segment_t segment = {.vector = vector, .boost = 1.0f, .tag = "tag_a"};
   int seeded = vub_insert_segments(ctx, "shared", &segment, 1, NULL, 0) == 0 &&
                vub_compact_index(ctx) == 0;
   check(seeded, 2, "seeds and compacts the shared entry");
 
-  /* 1. pure lock-free concurrent readers across threads with zero locks */
+  /* 1. pure lock-free concurrent readers including tag-filtered queries */
   thread_arg_t lockfree_arg = {
       .ctx = ctx, .vector = vector, .rwlock = NULL, .failures = 0};
   pthread_t readers[READER_COUNT];
@@ -94,7 +95,7 @@ int main(void) {
   }
   check(created &&
             __atomic_load_n(&lockfree_arg.failures, __ATOMIC_RELAXED) == 0,
-        3, "completes lock-free concurrent exact and HNSW queries");
+        3, "completes lock-free concurrent filtered and unfiltered queries");
 
   /* 2. caller-synchronized concurrent readers and writer */
   pthread_rwlock_t rwlock = PTHREAD_RWLOCK_INITIALIZER;
@@ -126,7 +127,8 @@ int main(void) {
 
   vub_query_result_t final_result = {0};
   int final_count = vub_query(ctx, vector, NULL, 1, &final_result);
-  check(final_count == 1 && ctx->current_count == 1, 6,
+  int final_entries = vub_count(ctx);
+  check(final_count == 1 && final_entries == 1, 6,
         "retains one valid final entry");
   vub_query_results_free(&final_result, final_count);
 
@@ -145,5 +147,6 @@ int main(void) {
   vub_destroy(second);
   vub_destroy(ctx);
   return !seeded || !created || lockfree_arg.failures != 0 ||
-         synced_arg.failures != 0 || final_count != 1 || !contexts_ok;
+         synced_arg.failures != 0 || final_count != 1 || final_entries != 1 ||
+         !contexts_ok;
 }

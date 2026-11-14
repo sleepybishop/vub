@@ -73,22 +73,27 @@ static inline uint32_t murmur3_32_int(uint32_t item, uint32_t seed) {
 /* initialize the math library (auto-detects SIMD capabilities) */
 void vub_math_init(void);
 
-/* mathematical operations */
+/* float mathematical operations */
 float vub_compute_dot_product(const float *a, const float *b, int dim);
 float vub_compute_euclidean_distance(const float *a, const float *b, int dim);
 float vub_compute_cosine_similarity(const float *a, const float *b, int dim);
 double vub_compute_vector_norm(const float *a, int dim);
-double vub_compute_sq8_norm(const uint8_t *q, int dim);
 float vub_compute_cosine_similarity_with_norms(const float *a, const float *b,
                                                int dim, double norm_a,
                                                double norm_b);
+
+/* symmetric signed SQ8 quantization and distance operations */
+void vub_quantize_sq8(const float *src, int8_t *dst, int dim, double *out_scale,
+                      double *out_norm);
+double vub_compute_sq8_norm(const int8_t *q, int dim, double scale);
+float vub_compute_sq8_dot_product(const float *a, const int8_t *q, int dim,
+                                  double scale);
+float vub_compute_sq8_euclidean_distance(const float *a, const int8_t *q,
+                                         int dim, double scale);
 float vub_compute_sq8_cosine_similarity_with_norms(const float *a,
-                                                   const uint8_t *q, int dim,
-                                                   double norm_a,
-                                                   double norm_q);
-float vub_compute_sq8_dot_product(const float *a, const uint8_t *q, int dim);
-float vub_compute_sq8_euclidean_distance(const float *a, const uint8_t *q,
-                                         int dim);
+                                                   const int8_t *q, int dim,
+                                                   double norm_a, double norm_q,
+                                                   double scale);
 
 #ifdef __cplusplus
 }

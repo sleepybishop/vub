@@ -7,7 +7,7 @@ use Test::More;
 
 my $support = abs_path('./vub_test_support');
 my $benchmark = abs_path('./vub_bench_matrix');
-subtest 'parser and popularity regressions' => sub {
+subtest 'parser regressions' => sub {
     open my $pipe, '-|', $support or die "support regression: $!";
     local $/;
     my $output = <$pipe>;
@@ -16,7 +16,7 @@ subtest 'parser and popularity regressions' => sub {
     print map { "# $_\n" } split /\n/, $output;
     is($status, 0, 'support regression executable succeeds');
     unlike($output, qr/^not ok/m, 'all support assertions pass');
-    like($output, qr/^ok 20 -/m, 'support executable reaches its final assertion');
+    like($output, qr/^ok 22 -/m, 'support executable reaches its final assertion');
 };
 
 my $original = getcwd();

@@ -1,5 +1,8 @@
 #include "vub_engine.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int test_number;
 static int failures;
@@ -141,15 +144,45 @@ static int filtered_candidates_case(void) {
     snprintf(expected, sizeof(expected), "doc_%d", 599 - i);
     complete &= strcmp(results[i].id, expected) == 0;
   }
-  int status = complete ? 1 : 0;
   vub_query_results_free(results, count);
-  char tags[1][160];
-  uint32_t counts[1];
-  count = vub_get_popular_tags(ctx, tags, counts, 1);
-  status |=
-      count == 1 && strcmp(tags[0], "wanted") == 0 && counts[0] == 1 ? 2 : 0;
   vub_destroy(ctx);
-  return status;
+  return complete;
+}
+
+/* exercise heuristic reverse-link shrinking across an asymmetric hub */
+static int reverse_link_diversity_case(void) {
+  vub_config_t config = {.dimension = 2,
+                         .max_entries = 48,
+                         .metric = VUB_METRIC_EUCLIDEAN,
+                         .hnsw_m = 3,
+                         .hnsw_ef_construction = 24,
+                         .hnsw_ef_search = 12};
+  vub_ctx_t *ctx = vub_init(&config);
+  if (!ctx) {
+    return 0;
+  }
+  int okay = vub_begin_bulk_load(ctx) == 0;
+  float hub[2] = {0.0f, 0.0f};
+  float bridge[2] = {-10.0f, 0.0f};
+  float remote[2] = {-20.0f, 0.0f};
+  okay &= insert(ctx, "hub", hub, NULL, 0);
+  okay &= insert(ctx, "bridge", bridge, NULL, 0);
+  okay &= insert(ctx, "remote", remote, NULL, 0);
+  int i;
+  for (i = 0; i < 32; i++) {
+    char id[32];
+    float crowd[2] = {0.05f + 0.001f * (float)i, 0.0f};
+    snprintf(id, sizeof(id), "crowd_%d", i);
+    okay &= insert(ctx, id, crowd, NULL, 0);
+  }
+  okay &= vub_end_bulk_load(ctx) == 0;
+  vub_query_result_t res = {0};
+  int count = vub_query_hnsw_ef(ctx, remote, NULL, 1, 10, &res);
+  okay &= count == 1 && res.id && strcmp(res.id, "remote") == 0 &&
+          fabsf(res.score) < 1e-5f;
+  vub_query_results_free(&res, count);
+  vub_destroy(ctx);
+  return okay;
 }
 
 static int same_live_segments(vub_ctx_t *ctx, const float *query) {
@@ -232,10 +265,10 @@ int main(void) {
         "deleted nearest candidates cannot hide the closest live vector");
   check(status & 2,
         "a deficient graph search returns all remaining live results");
-  status = filtered_candidates_case();
-  check(status & 1,
+  check(filtered_candidates_case(),
         "a large filtered population replenishes ineligible candidates");
-  check(status & 2, "an exhaustive HNSW fallback records tag popularity once");
+  check(reverse_link_diversity_case(),
+        "heuristic reverse-link pruning preserves cross-cluster bridges");
   for (metric = VUB_METRIC_COSINE; metric <= VUB_METRIC_DOT_PRODUCT; metric++) {
     status = mutation_case((vub_metric_t)metric);
     snprintf(description, sizeof(description),

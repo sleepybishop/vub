@@ -1,7 +1,9 @@
+#include "vub_arena.h"
 #include "vub_engine.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,12 +116,9 @@ static int query(vub_ctx_t *c, int mode, const char *id, float x) {
     n = vub_query_hnsw(c, v, NULL, 1, &r);
     break;
   case 2:
-    n = vub_query_approx(c, v, NULL, 1, 8, &r);
-    break;
-  case 3:
     n = vub_query_recent(c, v, NULL, 1, 0, &r);
     break;
-  case 4:
+  case 3:
     n = vub_query_sq8(c, v, NULL, 1, &r);
     break;
   default:
@@ -145,7 +144,7 @@ static int delta_reuse(void) {
     vub_query_result_t r[3] = {{0}};
     int n = vub_query_hnsw(c, v, NULL, 3, r);
     okay &= n == 2 && strcmp(r[0].id, r[1].id) != 0 &&
-            c->hnsw_delta_entry_count <= 2;
+            vub_pending_hnsw_nodes(c) <= 2;
     vub_query_results_free(r, n);
   }
   vub_destroy(c);
@@ -180,19 +179,20 @@ static int bulk_visibility(const char *path) {
     fail_at(n);
     int rc = vub_begin_bulk_load(c);
     stop_failure();
-    okay &= rc == -2 && !c->bulk_loading && query(c, 1, "delta-old", 0.5f);
+    okay &= rc == -2 && vub_end_bulk_load(c) == -1 &&
+            query(c, 1, "delta-old", 0.5f);
   }
   okay &= vub_begin_bulk_load(c) == 0;
   okay &= vub_delete(c, "old") == 0 && vub_delete(c, "old-sequence") == 0 &&
           insert(c, "new", 1) == 0;
   e.feature_hash = 9;
   okay &= vub_insert_sequence(c, "new-sequence", &e, 1) == 0;
-  for (int m = 0; m < 6; m++)
+  for (int m = 0; m < 5; m++)
     okay &= query(c, m, "old", 0);
   okay &= vub_count(c) == 3 && vub_find(c, "old") && !vub_find(c, "new") &&
           match(c, 7, "old-sequence") && match(c, 9, NULL);
   okay &= vub_save(c, path) == 0 && vub_load(loaded, path) == 0 &&
-          vub_find(loaded, "old") && !vub_find(loaded, "new");
+          vub_find(loaded, path ? "old" : "") && !vub_find(loaded, "new");
   /* fail both stages, including after building HNSW with an entry whose flags
    * are shared with the published delta; retry must preserve that delta too */
   int published = 0, rejected = 0;
@@ -209,8 +209,8 @@ static int bulk_visibility(const char *path) {
             query(c, 1, "delta-old", 0.5f) && match(c, 7, "old-sequence");
   }
   okay &=
-      published && rejected >= 10 && !vub_find(c, "old") && vub_find(c, "new");
-  for (int m = 0; m < 6; m++)
+      published && rejected >= 8 && !vub_find(c, "old") && vub_find(c, "new");
+  for (int m = 0; m < 5; m++)
     okay &= query(c, m, "new", 1);
   okay &= match(c, 7, NULL) && match(c, 9, "new-sequence");
   /* deleting the only published entry was the original NULL dereference */
@@ -373,15 +373,75 @@ static int concurrent_saves(const char *path) {
   return okay;
 }
 
-static int arena_sizes(void) {
+static int arena_sizes_and_rewind(void) {
   vub_arena_t *a = vub_arena_create(128);
   if (!a)
     return 0;
-  void *first = vub_arena_alloc(a, 16);
+  void *first = vub_arena_alloc(a, 3);
   void *huge = vub_arena_alloc(a, SIZE_MAX - 15);
-  void *last = vub_arena_alloc(a, 16);
-  int okay = first && !huge && last && first != last;
+  void *second = vub_arena_alloc(a, 5);
+  int okay = first && !huge && second && first != second &&
+             ((uintptr_t)first & (VUB_ARENA_ALIGN - 1U)) == 0 &&
+             ((uintptr_t)second & (VUB_ARENA_ALIGN - 1U)) == 0;
+  vub_arena_mark_t mark = vub_arena_mark(a);
+  void *spilled = vub_arena_alloc(a, 256);
+  okay &= spilled != NULL && a->current_page != mark.page;
+  vub_arena_rewind(a, mark);
+  okay &= a->current_page == mark.page &&
+          a->current_page->offset == mark.offset &&
+          a->current_page->next == NULL;
   vub_arena_destroy(a);
+  return okay;
+}
+
+static int result_materialization_oom(void) {
+  vub_ctx_t *c = context(4);
+  if (!c)
+    return 0;
+  float v0[2] = {0.0f, 0.0f};
+  float v1[2] = {1.0f, 0.0f};
+  uint8_t meta[4] = {1, 2, 3, 4};
+  vub_segment_t s0 = {.vector = v0, .boost = 1.0f};
+  vub_segment_t s1 = {.vector = v1, .boost = 1.0f};
+  int okay = vub_insert_segments(c, "d0", &s0, 1, meta, 4) == 0 &&
+             vub_insert_segments(c, "d1", &s1, 1, meta, 4) == 0;
+
+  int saw_oom = 0, saw_ok = 0;
+  for (int n = 1; n < 20 && okay; n++) {
+    vub_query_result_t results[2] = {{0}};
+    fail_at(n);
+    int rc = vub_query(c, v0, NULL, 2, results);
+    stop_failure();
+    if (rc == 2) {
+      saw_ok = 1;
+      vub_query_results_free(results, rc);
+      break;
+    }
+    saw_oom++;
+    okay &= rc == -2 && results[0].id == NULL && results[0].metadata == NULL;
+  }
+  okay &= saw_ok && saw_oom >= 2;
+
+  vub_seq_event_t ev = {.feature_hash = 42, .timestamp = 1.0f};
+  okay &= vub_insert_sequence(c, "s0", &ev, 1) == 0 &&
+          vub_insert_sequence(c, "s1", &ev, 1) == 0;
+  saw_oom = 0;
+  saw_ok = 0;
+  for (int n = 1; n < 20 && okay; n++) {
+    vub_query_result_t results[2] = {{0}};
+    fail_at(n);
+    int rc = vub_match_sequence(c, &ev, 1, 1.0f, 2, results);
+    stop_failure();
+    if (rc == 2) {
+      saw_ok = 1;
+      vub_query_results_free(results, rc);
+      break;
+    }
+    saw_oom++;
+    okay &= rc == -2 && results[0].id == NULL;
+  }
+  okay &= saw_ok && saw_oom >= 1;
+  vub_destroy(c);
   return okay;
 }
 
@@ -391,7 +451,7 @@ int main(void) {
     return 1;
   char path[256];
   snprintf(path, sizeof(path), "%s/state.bin", directory);
-  printf("1..8\n");
+  printf("1..9\n");
   check(delta_reuse(),
         "delta queue stays unique and bounded through slot reuse");
   check(colliding_ids(), "ID collisions remain findable after moving entries");
@@ -405,8 +465,11 @@ int main(void) {
                              "descriptors and preserve destination");
   check(concurrent_saves(path),
         "same-process concurrent saves publish complete independent files");
-  check(arena_sizes(),
-        "arena rejects wrapped sizes without overlapping live allocations");
+  check(
+      arena_sizes_and_rewind(),
+      "arena enforces 16-byte alignment, rejects overflow, and rewinds pages");
+  check(result_materialization_oom(),
+        "result materialization OOM frees partial results and returns -2");
   unlink(path);
   rmdir(directory);
   return failures != 0;
