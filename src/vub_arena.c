@@ -25,7 +25,7 @@ void *vub_arena_alloc(vub_arena_t *arena, size_t size) {
   size = (size + 7) & ~7;
 
   vub_page_t *page = arena->current_page;
-  if (!page || page->offset + size > page->size) {
+  if (!page || size > page->size - page->offset) {
     /* Allocate a new page */
     size_t next_page_size = arena->page_size;
     if (size > SIZE_MAX - sizeof(vub_page_t)) {

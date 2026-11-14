@@ -19,7 +19,11 @@ TARGETS = \
     src/vub_test_ekg \
     src/vub_test_robustness \
     src/vub_test_concurrency \
-    src/vub_test_search
+    src/vub_test_search \
+    src/vub_test_regressions \
+    src/vub_test_support \
+    src/vub_test_search_regressions \
+    src/vub_test_math
 
 all: $(TARGETS)
 
@@ -29,8 +33,8 @@ all: $(TARGETS)
 $(LIBVUB): $(ENGINE_OBJS)
 	$(AR) rcs $@ $^
 
-deps/vex/libvex.a:
-	$(MAKE) -C deps/vex
+deps/vex/libvex.a: deps/vex/vex.c deps/vex/vex.h deps/vex/Makefile
+	$(MAKE) -C deps/vex CC="$(CC)" AR="$(AR)" CFLAGS="$(CFLAGS)"
 
 src/vub_bench_matrix: src/vub_bench_matrix.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
@@ -51,6 +55,18 @@ src/vub_test_concurrency: src/vub_test_concurrency.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 src/vub_test_search: src/vub_test_search.o $(LIBVUB)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+src/vub_test_regressions: src/vub_test_regressions.o $(LIBVUB)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=fdopen -Wl,--wrap=fflush
+
+src/vub_test_support: src/vub_test_support.o $(LIBVUB) deps/vex/libvex.a
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+src/vub_test_search_regressions: src/vub_test_search_regressions.o $(LIBVUB)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+src/vub_test_math: src/vub_test_math.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 indent:

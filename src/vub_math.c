@@ -1,5 +1,7 @@
 #include "vub_math.h"
+#include <float.h>
 #include <math.h>
+#include <pthread.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
     defined(_M_IX86)
@@ -10,6 +12,46 @@
 #define VUB_ARCH_ARM 1
 #include <arm_neon.h>
 #endif
+
+/* all finite float products and their sums fit in double, including squared
+ * subnormals; retain SIMD float accumulation for ordinary magnitudes */
+static int float_accumulation_safe(double magnitude, int dim) {
+  return magnitude >= (double)FLT_MIN * (dim > 0 ? dim : 1) * 8.0 &&
+         magnitude <= (double)FLT_MAX / 8.0;
+}
+
+static float bounded_cosine(double dot, double norm_a, double norm_b) {
+  if (norm_a == 0.0 || norm_b == 0.0) {
+    return 0.0f;
+  }
+  double score = dot / (norm_a * norm_b);
+  if (score > 1.0)
+    score = 1.0;
+  if (score < -1.0)
+    score = -1.0;
+  return (float)score;
+}
+
+static float finish_cosine(const float *a, const float *b, int dim, float dot,
+                           float squared_a, float squared_b) {
+  double norm_a, norm_b;
+  if (float_accumulation_safe(squared_a, dim) &&
+      float_accumulation_safe(squared_b, dim) && isfinite(dot)) {
+    norm_a = sqrt((double)squared_a);
+    norm_b = sqrt((double)squared_b);
+    if (float_accumulation_safe(norm_a * norm_b, dim)) {
+      return bounded_cosine(dot, norm_a, norm_b);
+    }
+  }
+  double wide_dot = 0.0, wide_a = 0.0, wide_b = 0.0;
+  int i;
+  for (i = 0; i < dim; i++) {
+    wide_dot += (double)a[i] * b[i];
+    wide_a += (double)a[i] * a[i];
+    wide_b += (double)b[i] * b[i];
+  }
+  return bounded_cosine(wide_dot, sqrt(wide_a), sqrt(wide_b));
+}
 
 /* reference implementations */
 static float compute_dot_product_ref(const float *a, const float *b, int dim) {
@@ -35,12 +77,9 @@ static float compute_euclidean_distance_ref(const float *a, const float *b,
 static float compute_cosine_similarity_ref(const float *a, const float *b,
                                            int dim) {
   float dot = compute_dot_product_ref(a, b, dim);
-  float norm_a = sqrtf(compute_dot_product_ref(a, a, dim));
-  float norm_b = sqrtf(compute_dot_product_ref(b, b, dim));
-  if (norm_a == 0.0f || norm_b == 0.0f) {
-    return 0.0f;
-  }
-  return dot / (norm_a * norm_b);
+  float squared_a = compute_dot_product_ref(a, a, dim);
+  float squared_b = compute_dot_product_ref(b, b, dim);
+  return finish_cosine(a, b, dim, dot, squared_a, squared_b);
 }
 
 static float compute_sq8_dot_product_ref(const float *a, const uint8_t *q,
@@ -138,18 +177,14 @@ compute_cosine_similarity_avx2(const float *a, const float *b, int dim) {
     norm_a += a[i] * a[i];
     norm_b += b[i] * b[i];
   }
-  norm_a = sqrtf(norm_a);
-  norm_b = sqrtf(norm_b);
-  if (norm_a == 0.0f || norm_b == 0.0f)
-    return 0.0f;
-  return dot / (norm_a * norm_b);
+  return finish_cosine(a, b, dim, dot, norm_a, norm_b);
 }
 
 __attribute__((target("avx2,fma"))) static float
 compute_sq8_dot_product_avx2(const float *a, const uint8_t *q, int dim) {
   const float inv_scale = 1.0f / 127.5f;
   __m256 vscale = _mm256_set1_ps(inv_scale);
-  __m256 vbias = _mm256_set1_ps(-1.0f);
+  __m256 vbias = _mm256_set1_ps(127.5f);
   __m256 sum = _mm256_setzero_ps();
   int i = 0;
   for (; i <= dim - 8; i += 8) {
@@ -157,7 +192,7 @@ compute_sq8_dot_product_avx2(const float *a, const uint8_t *q, int dim) {
     __m128i vq8 = _mm_loadl_epi64((const __m128i *)&q[i]);
     __m256i vq32 = _mm256_cvtepu8_epi32(vq8);
     __m256 vqf = _mm256_cvtepi32_ps(vq32);
-    __m256 vdeq = _mm256_fmadd_ps(vqf, vscale, vbias);
+    __m256 vdeq = _mm256_mul_ps(_mm256_sub_ps(vqf, vbias), vscale);
     sum = _mm256_fmadd_ps(va, vdeq, sum);
   }
   float res[8];
@@ -175,7 +210,7 @@ __attribute__((target("avx2,fma"))) static float
 compute_sq8_euclidean_distance_avx2(const float *a, const uint8_t *q, int dim) {
   const float inv_scale = 1.0f / 127.5f;
   __m256 vscale = _mm256_set1_ps(inv_scale);
-  __m256 vbias = _mm256_set1_ps(-1.0f);
+  __m256 vbias = _mm256_set1_ps(127.5f);
   __m256 sum = _mm256_setzero_ps();
   int i = 0;
   for (; i <= dim - 8; i += 8) {
@@ -183,7 +218,7 @@ compute_sq8_euclidean_distance_avx2(const float *a, const uint8_t *q, int dim) {
     __m128i vq8 = _mm_loadl_epi64((const __m128i *)&q[i]);
     __m256i vq32 = _mm256_cvtepu8_epi32(vq8);
     __m256 vqf = _mm256_cvtepi32_ps(vq32);
-    __m256 vdeq = _mm256_fmadd_ps(vqf, vscale, vbias);
+    __m256 vdeq = _mm256_mul_ps(_mm256_sub_ps(vqf, vbias), vscale);
     __m256 diff = _mm256_sub_ps(va, vdeq);
     sum = _mm256_fmadd_ps(diff, diff, sum);
   }
@@ -254,18 +289,14 @@ compute_cosine_similarity_avx512(const float *a, const float *b, int dim) {
     norm_a += a[i] * a[i];
     norm_b += b[i] * b[i];
   }
-  norm_a = sqrtf(norm_a);
-  norm_b = sqrtf(norm_b);
-  if (norm_a == 0.0f || norm_b == 0.0f)
-    return 0.0f;
-  return dot / (norm_a * norm_b);
+  return finish_cosine(a, b, dim, dot, norm_a, norm_b);
 }
 
 __attribute__((target("avx512f"))) static float
 compute_sq8_dot_product_avx512(const float *a, const uint8_t *q, int dim) {
   const float inv_scale = 1.0f / 127.5f;
   __m512 vscale = _mm512_set1_ps(inv_scale);
-  __m512 vbias = _mm512_set1_ps(-1.0f);
+  __m512 vbias = _mm512_set1_ps(127.5f);
   __m512 sum = _mm512_setzero_ps();
   int i = 0;
   for (; i <= dim - 16; i += 16) {
@@ -273,7 +304,7 @@ compute_sq8_dot_product_avx512(const float *a, const uint8_t *q, int dim) {
     __m128i vq8 = _mm_loadu_si128((const __m128i *)&q[i]);
     __m512i vq32 = _mm512_cvtepu8_epi32(vq8);
     __m512 vqf = _mm512_cvtepi32_ps(vq32);
-    __m512 vdeq = _mm512_fmadd_ps(vqf, vscale, vbias);
+    __m512 vdeq = _mm512_mul_ps(_mm512_sub_ps(vqf, vbias), vscale);
     sum = _mm512_fmadd_ps(va, vdeq, sum);
   }
   float dot = _mm512_reduce_add_ps(sum);
@@ -289,7 +320,7 @@ compute_sq8_euclidean_distance_avx512(const float *a, const uint8_t *q,
                                       int dim) {
   const float inv_scale = 1.0f / 127.5f;
   __m512 vscale = _mm512_set1_ps(inv_scale);
-  __m512 vbias = _mm512_set1_ps(-1.0f);
+  __m512 vbias = _mm512_set1_ps(127.5f);
   __m512 sum = _mm512_setzero_ps();
   int i = 0;
   for (; i <= dim - 16; i += 16) {
@@ -297,7 +328,7 @@ compute_sq8_euclidean_distance_avx512(const float *a, const uint8_t *q,
     __m128i vq8 = _mm_loadu_si128((const __m128i *)&q[i]);
     __m512i vq32 = _mm512_cvtepu8_epi32(vq8);
     __m512 vqf = _mm512_cvtepi32_ps(vq32);
-    __m512 vdeq = _mm512_fmadd_ps(vqf, vscale, vbias);
+    __m512 vdeq = _mm512_mul_ps(_mm512_sub_ps(vqf, vbias), vscale);
     __m512 diff = _mm512_sub_ps(va, vdeq);
     sum = _mm512_fmadd_ps(diff, diff, sum);
   }
@@ -372,11 +403,7 @@ static float compute_cosine_similarity_neon(const float *a, const float *b,
     norm_a += a[i] * a[i];
     norm_b += b[i] * b[i];
   }
-  norm_a = sqrtf(norm_a);
-  norm_b = sqrtf(norm_b);
-  if (norm_a == 0.0f || norm_b == 0.0f)
-    return 0.0f;
-  return dot / (norm_a * norm_b);
+  return finish_cosine(a, b, dim, dot, norm_a, norm_b);
 }
 #endif
 
@@ -392,11 +419,10 @@ static float (*fn_compute_sq8_dot_product)(const float *, const uint8_t *,
 static float (*fn_compute_sq8_euclidean_distance)(
     const float *, const uint8_t *, int) = compute_sq8_euclidean_distance_ref;
 
-void vub_math_init(void) {
-  static int initialized = 0;
-  if (initialized)
-    return;
+static pthread_once_t math_once = PTHREAD_ONCE_INIT;
+static unsigned int math_initialized;
 
+static void initialize_math_dispatch(void) {
 #if defined(VUB_ARCH_X86)
   if (__builtin_cpu_supports("avx512f")) {
     fn_compute_dot_product = compute_dot_product_avx512;
@@ -404,7 +430,7 @@ void vub_math_init(void) {
     fn_compute_cosine_similarity = compute_cosine_similarity_avx512;
     fn_compute_sq8_dot_product = compute_sq8_dot_product_avx512;
     fn_compute_sq8_euclidean_distance = compute_sq8_euclidean_distance_avx512;
-  } else if (__builtin_cpu_supports("avx2")) {
+  } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
     fn_compute_dot_product = compute_dot_product_avx2;
     fn_compute_euclidean_distance = compute_euclidean_distance_avx2;
     fn_compute_cosine_similarity = compute_cosine_similarity_avx2;
@@ -417,27 +443,107 @@ void vub_math_init(void) {
   fn_compute_euclidean_distance = compute_euclidean_distance_neon;
   fn_compute_cosine_similarity = compute_cosine_similarity_neon;
 #endif
-
-  initialized = 1;
+  __atomic_store_n(&math_initialized, 1U, __ATOMIC_RELEASE);
 }
 
+static inline void ensure_math_dispatch(void) {
+  /* acquire pairs with publication of every dispatch pointer */
+  if (!__atomic_load_n(&math_initialized, __ATOMIC_ACQUIRE)) {
+    pthread_once(&math_once, initialize_math_dispatch);
+  }
+}
+
+void vub_math_init(void) { ensure_math_dispatch(); }
+
 float vub_compute_dot_product(const float *a, const float *b, int dim) {
+  ensure_math_dispatch();
   return fn_compute_dot_product(a, b, dim);
 }
 
 float vub_compute_euclidean_distance(const float *a, const float *b, int dim) {
+  ensure_math_dispatch();
   return fn_compute_euclidean_distance(a, b, dim);
 }
 
 float vub_compute_cosine_similarity(const float *a, const float *b, int dim) {
+  ensure_math_dispatch();
   return fn_compute_cosine_similarity(a, b, dim);
 }
 
 float vub_compute_sq8_dot_product(const float *a, const uint8_t *q, int dim) {
+  ensure_math_dispatch();
   return fn_compute_sq8_dot_product(a, q, dim);
 }
 
 float vub_compute_sq8_euclidean_distance(const float *a, const uint8_t *q,
                                          int dim) {
+  ensure_math_dispatch();
   return fn_compute_sq8_euclidean_distance(a, q, dim);
+}
+
+double vub_compute_vector_norm(const float *a, int dim) {
+  float squared_norm = vub_compute_dot_product(a, a, dim);
+  if (float_accumulation_safe(squared_norm, dim)) {
+    return sqrt((double)squared_norm);
+  }
+  double squared = 0.0;
+  int i;
+  for (i = 0; i < dim; i++) {
+    squared += (double)a[i] * a[i];
+  }
+  return sqrt(squared);
+}
+
+double vub_compute_sq8_norm(const uint8_t *q, int dim) {
+  const float inv_scale = 1.0f / 127.5f;
+  double squared = 0.0;
+  int i;
+  for (i = 0; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    squared += (double)deq * deq;
+  }
+  return sqrt(squared);
+}
+
+float vub_compute_cosine_similarity_with_norms(const float *a, const float *b,
+                                               int dim, double norm_a,
+                                               double norm_b) {
+  if (norm_a == 0.0 || norm_b == 0.0) {
+    return 0.0f;
+  }
+  if (float_accumulation_safe(norm_a * norm_b, dim)) {
+    float dot = vub_compute_dot_product(a, b, dim);
+    if (isfinite(dot)) {
+      return bounded_cosine(dot, norm_a, norm_b);
+    }
+  }
+  double dot = 0.0;
+  int i;
+  for (i = 0; i < dim; i++) {
+    dot += (double)a[i] * b[i];
+  }
+  return bounded_cosine(dot, norm_a, norm_b);
+}
+
+float vub_compute_sq8_cosine_similarity_with_norms(const float *a,
+                                                   const uint8_t *q, int dim,
+                                                   double norm_a,
+                                                   double norm_q) {
+  if (norm_a == 0.0 || norm_q == 0.0) {
+    return 0.0f;
+  }
+  if (float_accumulation_safe(norm_a * norm_q, dim)) {
+    float dot = vub_compute_sq8_dot_product(a, q, dim);
+    if (isfinite(dot)) {
+      return bounded_cosine(dot, norm_a, norm_q);
+    }
+  }
+  const float inv_scale = 1.0f / 127.5f;
+  double dot = 0.0;
+  int i;
+  for (i = 0; i < dim; i++) {
+    float deq = ((float)q[i] - 127.5f) * inv_scale;
+    dot += (double)a[i] * deq;
+  }
+  return bounded_cosine(dot, norm_a, norm_q);
 }

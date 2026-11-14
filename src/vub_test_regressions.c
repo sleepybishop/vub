@@ -1,0 +1,413 @@
+#include "vub_engine.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int tests, failures;
+static void check(int okay, const char *message) {
+  printf("%s %d - %s\n", okay ? "ok" : "not ok", ++tests, message);
+  failures += !okay;
+}
+
+/* fail every allocation boundary in turn without changing production APIs */
+static int fail_allocation, allocation_count;
+void *__real_malloc(size_t);
+void *__real_calloc(size_t, size_t);
+void *__wrap_malloc(size_t n) {
+  if (fail_allocation && ++allocation_count == fail_allocation)
+    return NULL;
+  return __real_malloc(n);
+}
+void *__wrap_calloc(size_t n, size_t s) {
+  if (fail_allocation && ++allocation_count == fail_allocation)
+    return NULL;
+  return __real_calloc(n, s);
+}
+static void fail_at(int n) {
+  allocation_count = 0;
+  fail_allocation = n;
+}
+static void stop_failure(void) { fail_allocation = 0; }
+
+static int io_failure, observed_fd = -1, observed_closes;
+static int synchronize_saves, opened_saves;
+static pthread_mutex_t save_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t save_cond = PTHREAD_COND_INITIALIZER;
+FILE *__real_fdopen(int, const char *);
+int __real_fclose(FILE *);
+int __real_fflush(FILE *);
+int __real_fsync(int);
+FILE *__wrap_fdopen(int fd, const char *mode) {
+  if (io_failure)
+    observed_fd = fd;
+  if (io_failure == 3) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  FILE *f = __real_fdopen(fd, mode);
+  if (synchronize_saves && f) {
+    pthread_mutex_lock(&save_mutex);
+    opened_saves++;
+    pthread_cond_broadcast(&save_cond);
+    while (opened_saves < 2)
+      pthread_cond_wait(&save_cond, &save_mutex);
+    pthread_mutex_unlock(&save_mutex);
+  }
+  return f;
+}
+int __wrap_fclose(FILE *f) {
+  if (io_failure)
+    observed_closes++;
+  int rc = __real_fclose(f);
+  if (io_failure == 4) {
+    errno = EIO;
+    return EOF;
+  }
+  return rc;
+}
+int __wrap_fflush(FILE *f) {
+  if (io_failure == 2) {
+    errno = ENOSPC;
+    return EOF;
+  }
+  return __real_fflush(f);
+}
+int __wrap_fsync(int fd) {
+  if (io_failure == 1) {
+    errno = EIO;
+    return -1;
+  }
+  return __real_fsync(fd);
+}
+
+static vub_ctx_t *context(int capacity) {
+  vub_config_t cfg = {
+      .dimension = 2, .max_entries = capacity, .metric = VUB_METRIC_EUCLIDEAN};
+  return vub_init(&cfg);
+}
+static int insert(vub_ctx_t *c, const char *id, float x) {
+  float v[2] = {x, 0};
+  vub_segment_t s = {.vector = v, .boost = 1, .tag = "body"};
+  return vub_insert_segments(c, id, &s, 1, NULL, 0);
+}
+static int match(vub_ctx_t *c, uint32_t hash, const char *id) {
+  vub_seq_event_t e = {.feature_hash = hash, .timestamp = 1};
+  vub_query_result_t r = {0};
+  int n = vub_match_sequence(c, &e, 1, 1, 1, &r);
+  int okay = id ? n == 1 && r.id && strcmp(r.id, id) == 0 : n == 0;
+  vub_query_results_free(&r, n);
+  return okay;
+}
+static int query(vub_ctx_t *c, int mode, const char *id, float x) {
+  float v[2] = {x, 0};
+  vub_query_result_t r = {0};
+  int n;
+  switch (mode) {
+  case 0:
+    n = vub_query(c, v, NULL, 1, &r);
+    break;
+  case 1:
+    n = vub_query_hnsw(c, v, NULL, 1, &r);
+    break;
+  case 2:
+    n = vub_query_approx(c, v, NULL, 1, 8, &r);
+    break;
+  case 3:
+    n = vub_query_recent(c, v, NULL, 1, 0, &r);
+    break;
+  case 4:
+    n = vub_query_sq8(c, v, NULL, 1, &r);
+    break;
+  default:
+    n = vub_query_range(c, v, 0, 2, NULL, 1, &r);
+    break;
+  }
+  int okay = id ? n == 1 && r.id && strcmp(r.id, id) == 0 : n == 0;
+  vub_query_results_free(&r, n);
+  return okay;
+}
+
+static int delta_reuse(void) {
+  vub_ctx_t *c = context(2);
+  if (!c)
+    return 0;
+  int okay = insert(c, "a", 0) == 0 && insert(c, "b", 1) == 0 &&
+             vub_compact_index(c) == 0;
+  for (int i = 0; i < 64 && okay; i++) {
+    /* alternate deleting the last slot and moving another queued entry */
+    const char *id = (i & 1) ? "a" : "b";
+    okay = vub_delete(c, id) == 0 && insert(c, id, (float)(i & 1)) == 0;
+    float v[2] = {0, 0};
+    vub_query_result_t r[3] = {{0}};
+    int n = vub_query_hnsw(c, v, NULL, 3, r);
+    okay &= n == 2 && strcmp(r[0].id, r[1].id) != 0 &&
+            c->hnsw_delta_entry_count <= 2;
+    vub_query_results_free(r, n);
+  }
+  vub_destroy(c);
+  return okay;
+}
+
+static int colliding_ids(void) {
+  const char *a = "doc-106042", *b = "doc-227633";
+  vub_ctx_t *c = context(3);
+  if (!c)
+    return 0;
+  int okay = insert(c, a, 0) == 0 && insert(c, "remove", 1) == 0 &&
+             insert(c, b, 2) == 0 && vub_delete(c, "remove") == 0;
+  okay &= vub_find(c, a) && vub_find(c, b) && insert(c, a, 3) == 1 &&
+          vub_count(c) == 2 && vub_delete(c, b) == 0 && vub_find(c, a);
+  vub_destroy(c);
+  return okay;
+}
+
+static int bulk_visibility(const char *path) {
+  vub_ctx_t *c = context(8), *loaded = context(8);
+  if (!c || !loaded) {
+    vub_destroy(c);
+    vub_destroy(loaded);
+    return 0;
+  }
+  vub_seq_event_t e = {.feature_hash = 7, .timestamp = 1};
+  int okay = insert(c, "old", 0) == 0 &&
+             vub_insert_sequence(c, "old-sequence", &e, 1) == 0 &&
+             vub_compact_index(c) == 0 && insert(c, "delta-old", 0.5f) == 0;
+  for (int n = 1; n <= 4; n++) {
+    fail_at(n);
+    int rc = vub_begin_bulk_load(c);
+    stop_failure();
+    okay &= rc == -2 && !c->bulk_loading && query(c, 1, "delta-old", 0.5f);
+  }
+  okay &= vub_begin_bulk_load(c) == 0;
+  okay &= vub_delete(c, "old") == 0 && vub_delete(c, "old-sequence") == 0 &&
+          insert(c, "new", 1) == 0;
+  e.feature_hash = 9;
+  okay &= vub_insert_sequence(c, "new-sequence", &e, 1) == 0;
+  for (int m = 0; m < 6; m++)
+    okay &= query(c, m, "old", 0);
+  okay &= vub_count(c) == 3 && vub_find(c, "old") && !vub_find(c, "new") &&
+          match(c, 7, "old-sequence") && match(c, 9, NULL);
+  okay &= vub_save(c, path) == 0 && vub_load(loaded, path) == 0 &&
+          vub_find(loaded, "old") && !vub_find(loaded, "new");
+  /* fail both stages, including after building HNSW with an entry whose flags
+   * are shared with the published delta; retry must preserve that delta too */
+  int published = 0, rejected = 0;
+  for (int n = 1; n < 100 && okay; n++) {
+    fail_at(n);
+    int rc = vub_end_bulk_load(c);
+    stop_failure();
+    if (rc == 0) {
+      published = 1;
+      break;
+    }
+    rejected++;
+    okay &= rc == -2 && query(c, 1, "old", 0) &&
+            query(c, 1, "delta-old", 0.5f) && match(c, 7, "old-sequence");
+  }
+  okay &=
+      published && rejected >= 10 && !vub_find(c, "old") && vub_find(c, "new");
+  for (int m = 0; m < 6; m++)
+    okay &= query(c, m, "new", 1);
+  okay &= match(c, 7, NULL) && match(c, 9, "new-sequence");
+  /* deleting the only published entry was the original NULL dereference */
+  okay &= vub_delete(c, "delta-old") == 0 &&
+          vub_delete(c, "new-sequence") == 0 && vub_begin_bulk_load(c) == 0 &&
+          vub_delete(c, "new") == 0 && query(c, 0, "new", 1) &&
+          vub_end_bulk_load(c) == 0 && query(c, 0, NULL, 0);
+  /* replacement and append also remain private */
+  okay &= insert(c, "replace", 0) == 0 && vub_begin_bulk_load(c) == 0 &&
+          insert(c, "replace", 1) == 1;
+  float v[2] = {2, 0};
+  vub_segment_t s = {.vector = v, .boost = 1};
+  okay &= vub_append_segment(c, "replace", &s) == 0 &&
+          vub_find(c, "replace")->segment_count == 1 &&
+          vub_find(c, "replace")->segments[0].vector[0] == 0 &&
+          vub_end_bulk_load(c) == 0 &&
+          vub_find(c, "replace")->segment_count == 2;
+  vub_destroy(loaded);
+  vub_destroy(c);
+  return okay;
+}
+
+static int load_failures(const char *path) {
+  vub_ctx_t *fixture = context(8), *c = context(8);
+  if (!fixture || !c) {
+    vub_destroy(fixture);
+    vub_destroy(c);
+    return 0;
+  }
+  vub_seq_event_t e = {.feature_hash = 7, .timestamp = 1};
+  int okay = insert(c, "original", 0) == 0 &&
+             vub_insert_sequence(c, "original-seq", &e, 1) == 0 &&
+             vub_compact_index(c) == 0 && insert(fixture, "loaded", 1) == 0 &&
+             insert(fixture, "loaded-second", 2) == 0;
+  e.feature_hash = 9;
+  okay &= vub_insert_sequence(fixture, "loaded-seq", &e, 1) == 0 &&
+          vub_save(fixture, path) == 0;
+  int success = 0, rejected = 0;
+  for (int n = 1; n < 100 && okay; n++) {
+    fail_at(n);
+    int rc = vub_load(c, path);
+    stop_failure();
+    if (rc == 0) {
+      success = 1;
+      break;
+    }
+    rejected++;
+    okay &= vub_count(c) == 2 && vub_find(c, "original") &&
+            !vub_find(c, "loaded") && query(c, 0, "original", 0) &&
+            query(c, 1, "original", 0) && match(c, 7, "original-seq");
+  }
+  okay &= success && rejected >= 8 && query(c, 1, "loaded", 1) &&
+          match(c, 9, "loaded-seq");
+  vub_destroy(fixture);
+  vub_destroy(c);
+  return okay;
+}
+
+static int sequence_failures(void) {
+  int okay = 1;
+  for (int operation = 0; operation < 3; operation++) {
+    vub_ctx_t *c = context(4);
+    if (!c)
+      return 0;
+    vub_seq_event_t a = {.feature_hash = 1, .timestamp = 1};
+    vub_seq_event_t b = {.feature_hash = 2, .timestamp = 1};
+    okay &= vub_insert_sequence(c, "a", &a, 1) == 0 &&
+            vub_insert_sequence(c, "b", &b, 1) == 0;
+    int success = 0, rejected = 0;
+    for (int n = 1; n < 20 && okay; n++) {
+      fail_at(n);
+      int rc = operation == 0   ? vub_delete(c, "a")
+               : operation == 1 ? vub_insert_sequence(c, "a", &b, 1)
+                                : insert(c, "a", 0);
+      stop_failure();
+      if (rc >= 0) {
+        success = 1;
+        break;
+      }
+      rejected++;
+      okay &= vub_count(c) == 2 && match(c, 1, "a") && match(c, 2, "b");
+    }
+    okay &= success && rejected >= 3 && match(c, 1, NULL);
+    if (operation == 0)
+      okay &= match(c, 2, "b") && vub_count(c) == 1;
+    vub_destroy(c);
+  }
+  return okay;
+}
+
+static int save_failures(const char *path) {
+  vub_ctx_t *c = context(2), *loaded = context(2);
+  if (!c || !loaded) {
+    vub_destroy(c);
+    vub_destroy(loaded);
+    return 0;
+  }
+  int okay = insert(c, "kept", 0) == 0 && vub_save(c, path) == 0 &&
+             insert(c, "new", 1) == 0;
+  for (int i = 1; i <= 4; i++) {
+    io_failure = i;
+    observed_fd = -1;
+    observed_closes = 0;
+    int rc = vub_save(c, path);
+    io_failure = 0;
+    okay &= rc < 0 && observed_fd >= 0 && fcntl(observed_fd, F_GETFD) == -1 &&
+            errno == EBADF && observed_closes == (i == 3 ? 0 : 1);
+    okay &= vub_load(loaded, path) == 0 && vub_count(loaded) == 1 &&
+            vub_find(loaded, "kept") && !vub_find(loaded, "new");
+  }
+  vub_destroy(c);
+  vub_destroy(loaded);
+  return okay;
+}
+
+typedef struct {
+  vub_ctx_t *ctx;
+  const char *path;
+  int rc;
+} save_arg_t;
+static void *save_thread(void *p) {
+  save_arg_t *arg = p;
+  arg->rc = vub_save(arg->ctx, arg->path);
+  return NULL;
+}
+static int concurrent_saves(const char *path) {
+  vub_ctx_t *a = context(2), *b = context(2), *loaded = context(2);
+  if (!a || !b || !loaded) {
+    vub_destroy(a);
+    vub_destroy(b);
+    vub_destroy(loaded);
+    return 0;
+  }
+  int okay = insert(a, "a", 0) == 0;
+  save_arg_t args[2] = {{a, path, -1}, {b, path, -1}};
+  pthread_t threads[2];
+  synchronize_saves = 1;
+  opened_saves = 0;
+  int first = pthread_create(&threads[0], NULL, save_thread, &args[0]);
+  int second = first == 0
+                   ? pthread_create(&threads[1], NULL, save_thread, &args[1])
+                   : -1;
+  if (second != 0) {
+    pthread_mutex_lock(&save_mutex);
+    opened_saves = 2;
+    pthread_cond_broadcast(&save_cond);
+    pthread_mutex_unlock(&save_mutex);
+  }
+  if (first == 0)
+    pthread_join(threads[0], NULL);
+  if (second == 0)
+    pthread_join(threads[1], NULL);
+  synchronize_saves = 0;
+  okay &= first == 0 && second == 0 && args[0].rc == 0 && args[1].rc == 0 &&
+          vub_load(loaded, path) == 0 &&
+          (vub_count(loaded) == 0 || vub_find(loaded, "a"));
+  vub_destroy(a);
+  vub_destroy(b);
+  vub_destroy(loaded);
+  return okay;
+}
+
+static int arena_sizes(void) {
+  vub_arena_t *a = vub_arena_create(128);
+  if (!a)
+    return 0;
+  void *first = vub_arena_alloc(a, 16);
+  void *huge = vub_arena_alloc(a, SIZE_MAX - 15);
+  void *last = vub_arena_alloc(a, 16);
+  int okay = first && !huge && last && first != last;
+  vub_arena_destroy(a);
+  return okay;
+}
+
+int main(void) {
+  char directory[] = "/tmp/vub-regressions-XXXXXX";
+  if (!mkdtemp(directory))
+    return 1;
+  char path[256];
+  snprintf(path, sizeof(path), "%s/state.bin", directory);
+  printf("1..8\n");
+  check(delta_reuse(),
+        "delta queue stays unique and bounded through slot reuse");
+  check(colliding_ids(), "ID collisions remain findable after moving entries");
+  check(bulk_visibility(path),
+        "bulk reads retain a stable published view until successful commit");
+  check(load_failures(path),
+        "every load allocation failure preserves searchable live data");
+  check(sequence_failures(),
+        "failed sequence mutation preserves postings and document identities");
+  check(save_failures(path), "flush sync close and fdopen failures close "
+                             "descriptors and preserve destination");
+  check(concurrent_saves(path),
+        "same-process concurrent saves publish complete independent files");
+  check(arena_sizes(),
+        "arena rejects wrapped sizes without overlapping live allocations");
+  unlink(path);
+  rmdir(directory);
+  return failures != 0;
+}

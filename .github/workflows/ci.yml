@@ -9,6 +9,10 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [release, address-undefined]
 
     steps:
     - name: Checkout repository
@@ -21,4 +25,33 @@ jobs:
 
     - name: Build and run tests
       run: |
-        make check
+        if [ "${{ matrix.build }}" = address-undefined ]; then
+          make check CC=clang \
+            CFLAGS='-Wall -Wextra -std=c99 -g -O1 -MMD -MP -D_GNU_SOURCE -I./deps/vex -fno-omit-frame-pointer -fsanitize=address,undefined' \
+            LDFLAGS='-lm -lpthread -fsanitize=address,undefined'
+        else
+          make check
+        fi
+      env:
+        ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+  thread-sanitizer:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+    - name: Install compiler and configure sanitizer address space
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang perl
+        sudo sysctl -w vm.mmap_rnd_bits=28
+    - name: Check concurrent queries and numerical dispatch
+      run: |
+        make src/vub_test_concurrency src/vub_test_math CC=clang \
+          CFLAGS='-Wall -Wextra -std=c99 -g -O1 -MMD -MP -D_GNU_SOURCE -I./deps/vex -fno-omit-frame-pointer -fsanitize=thread' \
+          LDFLAGS='-lm -lpthread -fsanitize=thread'
+        cd src
+        prove -v ../t/08_vub_concurrency.t ../t/14_vub_math.t
+      env:
+        TSAN_OPTIONS: halt_on_error=1

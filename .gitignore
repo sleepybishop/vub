@@ -21,3 +21,9 @@ src/vub_test_search
 .DS_Store
 Thumbs.db
 vecprjs/
+
+# Review regression executables
+src/vub_test_regressions
+src/vub_test_support
+src/vub_test_search_regressions
+src/vub_test_math

@@ -77,6 +77,15 @@ void vub_math_init(void);
 float vub_compute_dot_product(const float *a, const float *b, int dim);
 float vub_compute_euclidean_distance(const float *a, const float *b, int dim);
 float vub_compute_cosine_similarity(const float *a, const float *b, int dim);
+double vub_compute_vector_norm(const float *a, int dim);
+double vub_compute_sq8_norm(const uint8_t *q, int dim);
+float vub_compute_cosine_similarity_with_norms(const float *a, const float *b,
+                                               int dim, double norm_a,
+                                               double norm_b);
+float vub_compute_sq8_cosine_similarity_with_norms(const float *a,
+                                                   const uint8_t *q, int dim,
+                                                   double norm_a,
+                                                   double norm_q);
 float vub_compute_sq8_dot_product(const float *a, const uint8_t *q, int dim);
 float vub_compute_sq8_euclidean_distance(const float *a, const uint8_t *q,
                                          int dim);

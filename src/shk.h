@@ -402,7 +402,7 @@ static inline int shk_add(shk_t *sketch, const char *item, uint32_t increment) {
             b->fingerprint = fingerprint;
             count = inc_rem;
             memset(b->counts, 0, d * sizeof(uint32_t));
-            b->counts[0] = inc_rem;
+            b->counts[b->first] = inc_rem;
             if (count > max_sum)
               max_sum = count;
             break;

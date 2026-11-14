@@ -471,6 +471,35 @@ static void usage(const char *program) {
           program);
 }
 
+static char *create_benchmark_file(void) {
+  const char *directory = getenv("TMPDIR");
+  if (!directory || !directory[0]) {
+    directory = "/tmp";
+  }
+  const char suffix[] = "/vub-matrix-XXXXXX";
+  size_t length = strlen(directory);
+  if (length > SIZE_MAX - sizeof(suffix)) {
+    return NULL;
+  }
+  char *path = malloc(length + sizeof(suffix));
+  if (!path) {
+    return NULL;
+  }
+  memcpy(path, directory, length);
+  memcpy(path + length, suffix, sizeof(suffix));
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    free(path);
+    return NULL;
+  }
+  if (close(fd) != 0) {
+    unlink(path);
+    free(path);
+    return NULL;
+  }
+  return path;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   int entries = 2000;
@@ -526,7 +555,8 @@ int main(int argc, char **argv) {
   if (threads > operations) {
     threads = operations;
   }
-  if (entries > INT_MAX - writes - 16 ||
+  if (writes > INT_MAX - 16 || entries > INT_MAX - writes - 16 ||
+      entries > INT_MAX / segments_per_entry ||
       (size_t)operations > SIZE_MAX / (size_t)dimension / sizeof(float)) {
     fprintf(stderr, "error: benchmark dimensions overflow\n");
     return 2;
@@ -608,6 +638,7 @@ int main(int argc, char **argv) {
                      {BENCH_SQ8, "sq8"}};
   int case_count = (int)(sizeof(query_cases) / sizeof(query_cases[0]));
   int total_segments = entries * segments_per_entry;
+  int failed = 0;
   for (i = 0; i < case_count; i++) {
     if (scale_search && query_cases[i].kind != BENCH_EXACT) {
       continue;
@@ -616,6 +647,7 @@ int main(int argc, char **argv) {
         ctx, query_cases[i].kind, queries, expected_ids, operations, dimension,
         top_k, threads, total_segments, 0.0, NULL);
     print_result(query_cases[i].name, &stats, operations, threads, top_k);
+    failed |= stats.failures != 0;
   }
 
   const int hnsw_search_widths[] = {32, 64, 128, 256};
@@ -626,6 +658,7 @@ int main(int argc, char **argv) {
     char scenario[64];
     snprintf(scenario, sizeof(scenario), "hnsw_ef_%d", hnsw_search_widths[i]);
     print_result(scenario, &stats, operations, threads, hnsw_search_widths[i]);
+    failed |= stats.failures != 0;
   }
 
   if (!scale_search) {
@@ -637,6 +670,7 @@ int main(int argc, char **argv) {
       char scenario[64];
       snprintf(scenario, sizeof(scenario), "range_%.3f", range_fractions[i]);
       print_result(scenario, &stats, operations, threads, range_fractions[i]);
+      failed |= stats.failures != 0;
     }
 
     bench_stats_t mixed_writes;
@@ -645,14 +679,18 @@ int main(int argc, char **argv) {
         total_segments, writes, entries, &mixed_writes);
     print_result("mixed_read", &mixed_reads, operations, threads, writes);
     print_result("mixed_replace", &mixed_writes, writes, 1, threads);
+    failed |= mixed_reads.failures != 0 || mixed_writes.failures != 0;
 
     bench_stats_t replacement =
         run_replacement_benchmark(ctx, writes, entries, dimension);
     print_result("replace", &replacement, writes, 1, 0.0);
+    failed |= replacement.failures != 0;
 
+    char *save_path = create_benchmark_file();
     double save_start = monotonic_seconds();
     double save_cpu = process_cpu_seconds();
-    int save_result = vub_save(ctx, "vub_matrix_data.bin");
+    int save_result = save_path ? vub_save(ctx, save_path) : -1;
+    failed |= save_result != 0;
     double save_wall = monotonic_seconds() - save_start;
     printf("RESULT scenario=save operations=1 threads=1 parameter=0 "
            "throughput=%.2f avg_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f "
@@ -663,8 +701,8 @@ int main(int argc, char **argv) {
 
     double load_start = monotonic_seconds();
     double load_cpu = process_cpu_seconds();
-    int load_result =
-        save_result == 0 ? vub_load(ctx, "vub_matrix_data.bin") : -1;
+    int load_result = save_result == 0 ? vub_load(ctx, save_path) : -1;
+    failed |= load_result != 0;
     double load_wall = monotonic_seconds() - load_start;
     printf("RESULT scenario=load operations=1 threads=1 parameter=0 "
            "throughput=%.2f avg_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f "
@@ -672,11 +710,14 @@ int main(int argc, char **argv) {
            1.0 / load_wall, load_wall * 1e6, load_wall * 1e6, load_wall * 1e6,
            load_wall * 1e6, process_cpu_seconds() - load_cpu, load_wall,
            current_rss_kb(), load_result != 0);
+    if (save_path) {
+      failed |= unlink(save_path) != 0;
+      free(save_path);
+    }
   }
 
   free(queries);
   free(expected_ids);
   vub_destroy(ctx);
-  unlink("vub_matrix_data.bin");
-  return 0;
+  return failed ? 1 : 0;
 }

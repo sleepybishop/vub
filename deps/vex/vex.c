@@ -1,5 +1,6 @@
 #include "vex.h"
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
@@ -178,6 +179,12 @@ int vex_parse_text(const char *filepath, int dimension, vex_segment_t *segments,
     }
   }
 
+  if (word_idx > 0) {
+    word[word_idx] = '\0';
+    vector[murmur3_32_lower(word) % (uint32_t)dimension] += 1.0f;
+    has_words = 1;
+  }
+
   if (has_words && seg_count < max_segments) {
     if (emit_segment(&segments[seg_count], vector, dimension, start_offset,
                      char_offset, start_line, start_col, current_line,
@@ -205,8 +212,15 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
   int char_offset = 0;
 
   int in_comment = 0; /* 1 for block comment, 2 for line comment */
-  int in_string = 0;
+  int quote =
+      0; /* double-quoted strings and single-quoted character literals */
   int escape = 0;
+  enum {
+    CODE_TOKEN_NONE,
+    CODE_TOKEN_IDENTIFIER,
+    CODE_TOKEN_NUMBER
+  } token = CODE_TOKEN_NONE;
+  int previous = 0;
 
   int seg_count = 0;
   char word[256];
@@ -240,13 +254,13 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
       if (c == '\n') {
         in_comment = 0;
       }
-    } else if (in_string) {
+    } else if (quote) {
       if (escape) {
         escape = 0;
       } else if (c == '\\') {
         escape = 1;
-      } else if (c == '"') {
-        in_string = 0;
+      } else if (c == quote) {
+        quote = 0;
       }
     } else {
       if (c == '/') {
@@ -254,6 +268,7 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
         if (next == '*' || next == '/') {
           char_offset++;
           in_comment = (next == '*') ? 1 : 2;
+          token = CODE_TOKEN_NONE;
           if (word_idx > 0 && depth > 0) {
             word[word_idx] = '\0';
             vector[murmur3_32_lower(word) % (uint32_t)dimension] += 1.0f;
@@ -265,8 +280,50 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
         }
       }
 
-      if (c == '"') {
-        in_string = 1;
+      /* track preprocessing numbers independently of the bounded word buffer,
+       * including file-scope numbers and fractional/exponent separators */
+      int separator = 0;
+      if (token == CODE_TOKEN_NUMBER) {
+        if (c == '\'') {
+          int next = fgetc(f);
+          separator = next != EOF && (isalnum(next) || next == '_');
+          if (next != EOF) {
+            ungetc(next, f);
+          }
+        }
+        int exponent_sign =
+            (c == '+' || c == '-') && (previous == 'e' || previous == 'E' ||
+                                       previous == 'p' || previous == 'P');
+        if (!isalnum(c) && c != '_' && c != '.' && !exponent_sign &&
+            !separator) {
+          token = CODE_TOKEN_NONE;
+        }
+      } else if (token == CODE_TOKEN_IDENTIFIER && !isalnum(c) && c != '_') {
+        token = CODE_TOKEN_NONE;
+      }
+      if (token == CODE_TOKEN_NONE) {
+        if (isdigit(c)) {
+          token = CODE_TOKEN_NUMBER;
+        } else if (isalpha(c) || c == '_') {
+          token = CODE_TOKEN_IDENTIFIER;
+        } else if (c == '.') {
+          int next = fgetc(f);
+          if (next != EOF) {
+            if (isdigit(next)) {
+              token = CODE_TOKEN_NUMBER;
+            }
+            ungetc(next, f);
+          }
+        }
+      }
+      previous = c;
+      if (separator) {
+        goto track_char;
+      }
+
+      if (c == '"' || c == '\'') {
+        quote = c;
+        token = CODE_TOKEN_NONE;
         if (word_idx > 0 && depth > 0) {
           word[word_idx] = '\0';
           vector[murmur3_32_lower(word) % (uint32_t)dimension] += 1.0f;
@@ -354,26 +411,390 @@ static FILE *safe_popen_read(char *const argv[], pid_t *pid_out) {
     }
 
     execvp(argv[0], argv);
-    exit(127);
+    _exit(127);
   }
 
   close(p[1]);
   *pid_out = pid;
-  return fdopen(p[0], "r");
+  FILE *f = fdopen(p[0], "r");
+  if (!f) {
+    close(p[0]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+  }
+  return f;
 }
 
 static int safe_pclose(FILE *f, pid_t pid) {
   fclose(f);
-  int status;
-  waitpid(pid, &status, 0);
+  int status = -1;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return -1;
+    }
+  }
   return status;
 }
 
-/* parse code using clang JSON AST structural walk */
+/* tokenize JSON structurally so reference metadata is never mistaken for AST
+ * children; each token records the token immediately after its subtree */
+typedef struct {
+  const char *text;
+  size_t length;
+  size_t next;
+  size_t parent;
+  char type;
+} json_token_t;
+
+typedef struct {
+  const char *cursor;
+  json_token_t *tokens;
+  size_t count;
+  size_t capacity;
+  int allocation_failed;
+} json_parser_t;
+
+static void json_whitespace(json_parser_t *parser) {
+  while (*parser->cursor == ' ' || *parser->cursor == '\n' ||
+         *parser->cursor == '\r' || *parser->cursor == '\t') {
+    parser->cursor++;
+  }
+}
+
+/* open containers form a stack through token parent indices, so neither
+ * JSON nesting nor token-buffer reallocations consume the C call stack */
+static int json_value(json_parser_t *parser) {
+  enum {
+    JSON_VALUE,
+    JSON_KEY,
+    JSON_OBJECT_FIRST,
+    JSON_ARRAY_FIRST,
+    JSON_AFTER_VALUE
+  } state = JSON_VALUE;
+  size_t parent = SIZE_MAX;
+  for (;;) {
+    json_whitespace(parser);
+    if (state == JSON_AFTER_VALUE || state == JSON_OBJECT_FIRST ||
+        state == JSON_ARRAY_FIRST) {
+      if (parent == SIZE_MAX) {
+        return 1;
+      }
+      char container = parser->tokens[parent].type;
+      char close = container == '{' ? '}' : ']';
+      if (*parser->cursor == close) {
+        parser->cursor++;
+        parser->tokens[parent].next = parser->count;
+        parent = parser->tokens[parent].parent;
+        state = JSON_AFTER_VALUE;
+        continue;
+      }
+      if (state == JSON_AFTER_VALUE) {
+        if (*parser->cursor != ',') {
+          return 0;
+        }
+        parser->cursor++;
+        json_whitespace(parser);
+      }
+      state = container == '{' ? JSON_KEY : JSON_VALUE;
+    }
+    int key = state == JSON_KEY;
+    char type = *parser->cursor;
+    if (key && type != '"') {
+      return 0;
+    }
+    if (parser->count == parser->capacity) {
+      size_t capacity = parser->capacity ? parser->capacity * 2 : 256;
+      if (capacity < parser->capacity ||
+          capacity > SIZE_MAX / sizeof(*parser->tokens)) {
+        parser->allocation_failed = 1;
+        return 0;
+      }
+      json_token_t *tokens =
+          realloc(parser->tokens, capacity * sizeof(*tokens));
+      if (!tokens) {
+        parser->allocation_failed = 1;
+        return 0;
+      }
+      parser->tokens = tokens;
+      parser->capacity = capacity;
+    }
+    size_t index = parser->count++;
+    const char *start = parser->cursor;
+    parser->tokens[index] =
+        (json_token_t){.text = start, .type = type, .parent = parent};
+    if (type == '{' || type == '[') {
+      parent = index;
+      parser->cursor++;
+      state = type == '{' ? JSON_OBJECT_FIRST : JSON_ARRAY_FIRST;
+      continue;
+    }
+    if (type == '"') {
+      parser->cursor++;
+      start = parser->cursor;
+      while (*parser->cursor && *parser->cursor != '"') {
+        unsigned char c = (unsigned char)*parser->cursor++;
+        if (c < 0x20) {
+          return 0;
+        }
+        if (c == '\\') {
+          char escape = *parser->cursor;
+          if (!escape) {
+            return 0;
+          }
+          parser->cursor++;
+          if (escape == 'u') {
+            for (int i = 0; i < 4; i++) {
+              if (!isxdigit((unsigned char)*parser->cursor)) {
+                return 0;
+              }
+              parser->cursor++;
+            }
+          } else if (!strchr("\"\\/bfnrt", escape)) {
+            return 0;
+          }
+        }
+      }
+      if (*parser->cursor != '"') {
+        return 0;
+      }
+      parser->tokens[index].text = start;
+      parser->tokens[index].length = (size_t)(parser->cursor - start);
+      parser->cursor++;
+    } else if (type == 't' || type == 'f' || type == 'n') {
+      const char *literal = type == 't'   ? "true"
+                            : type == 'f' ? "false"
+                                          : "null";
+      size_t length = strlen(literal);
+      if (strncmp(parser->cursor, literal, length) != 0) {
+        return 0;
+      }
+      parser->cursor += length;
+    } else {
+      if (*parser->cursor == '-') {
+        parser->cursor++;
+      }
+      if (*parser->cursor == '0') {
+        parser->cursor++;
+      } else {
+        if (*parser->cursor < '1' || *parser->cursor > '9') {
+          return 0;
+        }
+        while (isdigit((unsigned char)*parser->cursor)) {
+          parser->cursor++;
+        }
+      }
+      if (*parser->cursor == '.') {
+        parser->cursor++;
+        if (!isdigit((unsigned char)*parser->cursor)) {
+          return 0;
+        }
+        while (isdigit((unsigned char)*parser->cursor)) {
+          parser->cursor++;
+        }
+      }
+      if (*parser->cursor == 'e' || *parser->cursor == 'E') {
+        parser->cursor++;
+        if (*parser->cursor == '+' || *parser->cursor == '-') {
+          parser->cursor++;
+        }
+        if (!isdigit((unsigned char)*parser->cursor)) {
+          return 0;
+        }
+        while (isdigit((unsigned char)*parser->cursor)) {
+          parser->cursor++;
+        }
+      }
+    }
+    parser->tokens[index].next = parser->count;
+    if (key) {
+      json_whitespace(parser);
+      if (*parser->cursor != ':') {
+        return 0;
+      }
+      parser->cursor++;
+      state = JSON_VALUE;
+    } else {
+      state = JSON_AFTER_VALUE;
+    }
+  }
+}
+
+static int json_string_is(const json_token_t *token, const char *value) {
+  return token->type == '"' && token->length == strlen(value) &&
+         memcmp(token->text, value, token->length) == 0;
+}
+
+static size_t json_property(const json_token_t *tokens, size_t object,
+                            const char *key) {
+  size_t end = tokens[object].next;
+  if (tokens[object].type != '{') {
+    return end;
+  }
+  for (size_t i = object + 1; i < end;) {
+    size_t value = i + 1;
+    if (json_string_is(&tokens[i], key)) {
+      return value;
+    }
+    i = tokens[value].next;
+  }
+  return end;
+}
+
+/* visit only inner-array edges; parent indices let the walk return to an
+ * ancestor's next child without recursion or visiting reference metadata */
+static size_t ast_next(const json_token_t *tokens, size_t node, size_t root,
+                       int descend) {
+  if (descend) {
+    size_t inner = json_property(tokens, node, "inner");
+    if (inner < tokens[node].next && tokens[inner].type == '[' &&
+        inner + 1 < tokens[inner].next) {
+      return inner + 1;
+    }
+  }
+  while (node != root) {
+    size_t siblings = tokens[node].parent;
+    if (tokens[node].next < tokens[siblings].next) {
+      return tokens[node].next;
+    }
+    node = tokens[siblings].parent;
+  }
+  return tokens[root].next;
+}
+
+static void ast_histogram(const json_token_t *tokens, size_t root,
+                          float *vector, int dimension) {
+  for (size_t node = root; node < tokens[root].next;
+       node = ast_next(tokens, node, root, 1)) {
+    size_t kind = json_property(tokens, node, "kind");
+    if (kind < tokens[node].next && tokens[kind].type == '"') {
+      uint32_t hash =
+          murmur3_32_bytes(tokens[kind].text, (int)tokens[kind].length);
+      vector[hash % (uint32_t)dimension] += 1.0f;
+    }
+  }
+}
+
+static int ast_segments(const json_token_t *tokens, size_t root, float *vector,
+                        int dimension, vex_segment_t *segments,
+                        int max_segments, int *count) {
+  size_t node = root;
+  while (node < tokens[root].next && *count < max_segments) {
+    int descend = 1;
+    size_t kind = json_property(tokens, node, "kind");
+    size_t inner = json_property(tokens, node, "inner");
+    if (kind < tokens[node].next &&
+        json_string_is(&tokens[kind], "FunctionDecl") &&
+        inner < tokens[node].next && tokens[inner].type == '[') {
+      for (size_t child = inner + 1; child < tokens[inner].next;
+           child = tokens[child].next) {
+        size_t child_kind = json_property(tokens, child, "kind");
+        if (child_kind < tokens[child].next &&
+            (json_string_is(&tokens[child_kind], "CompoundStmt") ||
+             json_string_is(&tokens[child_kind], "CXXTryStmt"))) {
+          memset(vector, 0, (size_t)dimension * sizeof(*vector));
+          ast_histogram(tokens, node, vector, dimension);
+          if (!emit_segment(&segments[*count], vector, dimension, 0, 0, 1, 1, 1,
+                            1, "code")) {
+            return 0;
+          }
+          (*count)++;
+          descend = 0;
+          break;
+        }
+      }
+    }
+    node = ast_next(tokens, node, root, descend);
+  }
+  return 1;
+}
+
+/* parse only AST child edges and emit one histogram per function definition */
 int vex_parse_code_ast(const char *filepath, int dimension,
                        vex_segment_t *segments, int max_segments) {
-  char *argv[] = {"clang",         "-Xclang",        "-ast-dump=json",
-                  "-fsyntax-only", (char *)filepath, NULL};
+  if (!filepath || dimension <= 0 || !segments || max_segments <= 0) {
+    return -1;
+  }
+  char *argv[] = {
+      "clang",          "-Xclang", "-ast-dump=json", "-fsyntax-only", "--",
+      (char *)filepath, NULL};
+  pid_t pid = -1;
+  FILE *f = safe_popen_read(argv, &pid);
+  if (!f) {
+    return -1;
+  }
+  size_t size = 0;
+  size_t capacity = 16384;
+  char *json = malloc(capacity);
+  int error = json ? 0 : -2;
+  while (!error) {
+    size_t received = fread(json + size, 1, capacity - size - 1, f);
+    size += received;
+    if (feof(f) || ferror(f)) {
+      if (ferror(f)) {
+        error = -1;
+      }
+      break;
+    }
+    if (capacity > SIZE_MAX / 2) {
+      error = -2;
+      break;
+    }
+    capacity *= 2;
+    char *larger = realloc(json, capacity);
+    if (!larger) {
+      error = -2;
+      break;
+    }
+    json = larger;
+  }
+  int status = safe_pclose(f, pid);
+  if (status < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    error = error ? error : -1;
+  }
+  json_parser_t parser = {0};
+  float *vector = NULL;
+  int count = 0;
+  if (!error) {
+    json[size] = '\0';
+    parser.cursor = json;
+    if (!json_value(&parser)) {
+      error = parser.allocation_failed ? -2 : -1;
+    } else {
+      json_whitespace(&parser);
+      if (*parser.cursor || parser.tokens[0].type != '{') {
+        error = -1;
+      }
+    }
+  }
+  if (!error) {
+    vector = calloc((size_t)dimension, sizeof(*vector));
+    if (!vector || !ast_segments(parser.tokens, 0, vector, dimension, segments,
+                                 max_segments, &count)) {
+      error = -2;
+    }
+  }
+  free(vector);
+  free(parser.tokens);
+  free(json);
+  if (error) {
+    for (int i = 0; i < count; i++) {
+      free(segments[i].vector);
+      segments[i].vector = NULL;
+    }
+    return error;
+  }
+  return count;
+}
+
+/* parse code using LLVM IR instruction type histograms */
+int vex_parse_code_llvm(const char *filepath, int dimension,
+                        vex_segment_t *segments, int max_segments) {
+  if (!filepath || dimension <= 0 || !segments || max_segments <= 0) {
+    return -1;
+  }
+  /* stream IR from clang without creating or removing an input-adjacent file */
+  char *argv[] = {"clang",          "-O0", "-S", "-emit-llvm", "-o", "-", "--",
+                  (char *)filepath, NULL};
   pid_t pid = -1;
   FILE *f = safe_popen_read(argv, &pid);
   if (!f) {
@@ -383,89 +804,6 @@ int vex_parse_code_ast(const char *filepath, int dimension,
   float *vector = calloc((size_t)dimension, sizeof(float));
   if (!vector) {
     safe_pclose(f, pid);
-    return -2;
-  }
-
-  int seg_count = 0;
-  char line[4096];
-  int has_active_seg = 0;
-
-  while (fgets(line, sizeof(line), f)) {
-    /* search for kind field: "kind": "Value" */
-    char *kind_ptr = strstr(line, "\"kind\":");
-    if (kind_ptr) {
-      char *start = strchr(kind_ptr + 7, '"');
-      if (start) {
-        char *end = strchr(start + 1, '"');
-        if (end) {
-          char kind_name[128];
-          int len = (int)(end - (start + 1));
-          if (len > 127)
-            len = 127;
-          memcpy(kind_name, start + 1, (size_t)len);
-          kind_name[len] = '\0';
-
-          int dim =
-              (int)(murmur3_32_bytes(kind_name, len) % (uint32_t)dimension);
-          vector[dim] += 1.0f;
-
-          /* start a new segment on each FunctionDecl */
-          if (strcmp(kind_name, "FunctionDecl") == 0) {
-            if (has_active_seg && seg_count < max_segments) {
-              if (emit_segment(&segments[seg_count], vector, dimension, 0, 0, 1,
-                               1, 1, 1, "code")) {
-                seg_count++;
-              }
-              memset(vector, 0, (size_t)dimension * sizeof(float));
-            }
-            has_active_seg = 1;
-          }
-        }
-      }
-    }
-  }
-
-  if (has_active_seg && seg_count < max_segments) {
-    if (emit_segment(&segments[seg_count], vector, dimension, 0, 0, 1, 1, 1, 1,
-                     "code")) {
-      seg_count++;
-    }
-  }
-
-  free(vector);
-  safe_pclose(f, pid);
-  return seg_count;
-}
-
-/* parse code using LLVM IR instruction type histograms */
-int vex_parse_code_llvm(const char *filepath, int dimension,
-                        vex_segment_t *segments, int max_segments) {
-  char ll_path[512];
-  snprintf(ll_path, sizeof(ll_path), "%s.ll", filepath);
-
-  char *argv[] = {"clang",          "-O0", "-S", "-emit-llvm", "-o", ll_path,
-                  (char *)filepath, NULL};
-  pid_t pid = -1;
-  FILE *proc = safe_popen_read(argv, &pid);
-  if (!proc) {
-    return -1;
-  }
-  int status = safe_pclose(proc, pid);
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    remove(ll_path);
-    return -1;
-  }
-
-  FILE *f = fopen(ll_path, "r");
-  if (!f) {
-    remove(ll_path);
-    return -1;
-  }
-
-  float *vector = calloc((size_t)dimension, sizeof(float));
-  if (!vector) {
-    fclose(f);
-    remove(ll_path);
     return -2;
   }
 
@@ -489,6 +827,8 @@ int vex_parse_code_llvm(const char *filepath, int dimension,
 
     /* stop at attributes section at the end of functions */
     if (strncmp(line, "attributes ", 11) == 0) {
+      while (fgets(line, sizeof(line), f)) {
+      }
       break;
     }
 
@@ -528,8 +868,16 @@ int vex_parse_code_llvm(const char *filepath, int dimension,
   }
 
   free(vector);
-  fclose(f);
-  remove(ll_path);
+  int read_failed = ferror(f);
+  int status = safe_pclose(f, pid);
+  if (read_failed || status < 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0) {
+    for (int i = 0; i < seg_count; i++) {
+      free(segments[i].vector);
+      segments[i].vector = NULL;
+    }
+    return -1;
+  }
   return seg_count;
 }
 

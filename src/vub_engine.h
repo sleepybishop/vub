@@ -32,7 +32,8 @@ typedef struct {
   float *vector;
   uint8_t *quantized_vector; /* SQ8 quantized representation */
   uint32_t coarse_sig;       /* coarse LSH bit-signature */
-  float vector_norm;         /* cached L2 norm for cosine search */
+  double vector_norm;        /* cached L2 norm for cosine search */
+  double quantized_norm;     /* cached L2 norm of dequantized SQ8 values */
 
   /* location metadata */
   float start_time; /* timestamp in seconds */
@@ -77,8 +78,8 @@ struct vub_hnsw_index;
 struct vub_inv_snapshot;
 struct vub_id_slot;
 
-/* database context (lock-free concurrent reads, caller-synced writes) */
-typedef struct {
+/* database context (concurrent reads; writes require exclusion from readers) */
+typedef struct vub_ctx {
   int dimension;
   int max_entries;
   int current_count;
@@ -93,6 +94,9 @@ typedef struct {
   size_t id_table_tombstones;
 
   int bulk_loading;
+  struct vub_ctx *read_snapshot; /* published view during a bulk transaction */
+  struct vub_ctx *read_owner;    /* owner of shared read-side statistics */
+  int staging_indexes; /* internal: build without changing live flags */
   struct vub_hnsw_index *hnsw_index;
   struct vub_inv_snapshot *inv_snapshot;
 
@@ -146,9 +150,12 @@ int vub_insert_segments(vub_ctx_t *ctx, const char *id,
 int vub_append_segment(vub_ctx_t *ctx, const char *id,
                        const vub_segment_t *segment);
 int vub_delete(vub_ctx_t *ctx, const char *id);
+/* reads and saves retain the pre-batch view until end succeeds; failed end
+ * leaves the batch open for retry and vub_load rejects an open batch */
 int vub_begin_bulk_load(vub_ctx_t *ctx);
 int vub_end_bulk_load(vub_ctx_t *ctx);
 int vub_compact_index(vub_ctx_t *ctx);
+/* borrowed, read-only entry; invalidated by load/destroy */
 vub_entry_t *vub_find(vub_ctx_t *ctx, const char *id);
 int vub_query(vub_ctx_t *ctx, const float *query_vector, const char *filter_tag,
               int top_k, vub_query_result_t *results);
