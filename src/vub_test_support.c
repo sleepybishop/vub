@@ -42,8 +42,82 @@ static void free_segments(vex_segment_t *segments, int count) {
   memset(segments, 0, 8 * sizeof(*segments));
 }
 
+static int raw_string_boundaries(const char *path) {
+  const char *prefixes[] = {"R", "u8R", "uR", "UR", "LR"};
+  const char *delimiters[] = {"", "tag", "abcdefghijklmnop", "a\"b"};
+  for (size_t p = 0; p < sizeof(prefixes) / sizeof(*prefixes); p++) {
+    for (size_t d = 0; d < sizeof(delimiters) / sizeof(*delimiters); d++) {
+      char source[1024];
+      snprintf(
+          source, sizeof(source),
+          "const auto *outside = %s\"%s(\" } {)%s\";\n"
+          "auto first() {\n"
+          " const auto *value = %s\"%s(embedded quote: \" and braces: } {\n"
+          "// comment marker and backslash: \\\"\n"
+          "near terminator: )wrong\" and repeated parens: ))\n"
+          ")%s\";\n"
+          " return value;\n"
+          "}\nint second() {return 2;}\n",
+          prefixes[p], delimiters[d], delimiters[d], prefixes[p], delimiters[d],
+          delimiters[d]);
+      vex_segment_t segments[8] = {{0}};
+      float expected[128];
+      int okay = write_text(path, source);
+      int count = vex_parse_code(path, 128, segments, 8);
+      const char *first = strstr(source, "auto first()");
+      const char *second = strstr(source, "int second()");
+      okay &= count == 2 &&
+              segments[0].start_offset == strchr(first, '{') - source &&
+              segments[0].end_offset ==
+                  strstr(source, "}\nint second") - source + 1 &&
+              segments[0].start_line == 2 && segments[0].end_line == 8 &&
+              segments[1].start_offset == strchr(second, '{') - source &&
+              segments[1].end_offset == (int)strlen(source) - 1 &&
+              segments[1].start_line == 9 && segments[1].end_line == 9;
+      if (count == 2) {
+        memcpy(expected, segments[0].vector, sizeof(expected));
+      }
+      free_segments(segments, count);
+      if (!okay) {
+        return 0;
+      }
+
+      snprintf(source, sizeof(source),
+               "auto first() { const auto *value = %s\"%s(plain)%s\";"
+               " return value; }\nint second() {return 2;}\n",
+               prefixes[p], delimiters[d], delimiters[d]);
+      okay = write_text(path, source);
+      count = vex_parse_code(path, 128, segments, 8);
+      okay &= count == 2 &&
+              memcmp(expected, segments[0].vector, sizeof(expected)) == 0;
+      free_segments(segments, count);
+      if (!okay) {
+        return 0;
+      }
+    }
+  }
+  /* non-raw strings after raw prefixes in headers/C++ must keep quotes intact
+   */
+  const char *non_raw =
+      "#define R \"prefix\"\n"
+      "const char *a(void) {return R\"body\";}\n"
+      "const char *b(void) {return u8R\"a\\\"b{\";}\n"
+      "const char *c(void) {return LR\"abcdefghijklmnopq(}\";}\n"
+      "int d(void) {return 2;}\n";
+  vex_segment_t fallback[8] = {{0}};
+  int okay = write_text(path, non_raw);
+  int count = vex_parse_code(path, 128, fallback, 8);
+  okay &= count == 4 && fallback[0].start_line == 2 &&
+          fallback[0].end_line == 2 && fallback[1].start_line == 3 &&
+          fallback[1].end_line == 3 && fallback[2].start_line == 4 &&
+          fallback[2].end_line == 4 && fallback[3].start_line == 5 &&
+          fallback[3].end_line == 5;
+  free_segments(fallback, count);
+  return okay;
+}
+
 int main(void) {
-  printf("1..22\n");
+  printf("1..24\n");
   char directory[] = "/tmp/vub-support-XXXXXX";
   if (!mkdtemp(directory)) {
     fprintf(stderr, "cannot create support test directory\n");
@@ -133,6 +207,25 @@ int main(void) {
           description);
     free_segments(segments, count);
   }
+
+  check(raw_string_boundaries(cpp_path),
+        "C++ raw string prefixes and delimiters preserve blocks and token "
+        "histograms");
+
+  const char *macro_strings = "#define R \"prefix\"\n"
+                              "const char *a(void) {return R\"body\";}\n"
+                              "const char *b(void) {return R\"(body)\";}\n"
+                              "int c(void) {return 2;}\n";
+  okay = write_text(code_path, macro_strings);
+  count = vex_parse_code(code_path, 128, segments, 8);
+  check(okay && count == 3 && segments[0].start_line == 2 &&
+            segments[0].end_line == 2 && segments[1].start_line == 3 &&
+            segments[1].end_line == 3 && segments[2].start_line == 4 &&
+            segments[2].end_line == 4 &&
+            memcmp(segments[0].vector, segments[1].vector, sizeof(expected)) ==
+                0,
+        "C macro names before ordinary strings do not start C++ raw literals");
+  free_segments(segments, count);
 
   okay = write_text(code_path, "int a(void) {return 1;}\n"
                                "int b(void) {return a();}\n");

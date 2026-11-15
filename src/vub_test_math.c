@@ -50,6 +50,101 @@ static double reference_euclidean(const float *a, const float *b, int dim) {
   return sqrt(sum);
 }
 
+/* use relative tolerance so zero cannot pass for tiny distances */
+static int relative_distance(float actual, double expected) {
+  return isfinite(actual) &&
+         (actual == (float)expected ||
+          fabs((double)actual - expected) <= fabs(expected) * 0.000002);
+}
+
+static int euclidean_underflow_dimensions(int quantized) {
+  const float scales[] = {1e-20f, 1e-23f, 1e-30f, nextafterf(0.0f, 1.0f)};
+  float a[129], b[129];
+  int8_t q[129];
+  int sample, dim, i;
+  for (sample = 0; sample < (int)(sizeof(scales) / sizeof(scales[0]));
+       sample++) {
+    for (dim = 1; dim <= 129; dim++) {
+      for (i = 0; i < dim; i++) {
+        a[i] = scales[sample] * (float)(i % 3 + 1);
+        b[i] = -scales[sample];
+        q[i] = -1;
+      }
+      float distance = quantized ? vub_compute_sq8_euclidean_distance(
+                                       a, q, dim, (double)scales[sample])
+                                 : vub_compute_euclidean_distance(a, b, dim);
+      if (!relative_distance(distance, reference_euclidean(a, b, dim)))
+        return 0;
+
+      /* tiny difference alongside identical unit components */
+      for (i = 0; i < dim; i++) {
+        a[i] = b[i] = 1.0f;
+        q[i] = 1;
+      }
+      a[dim - 1] = scales[sample];
+      b[dim - 1] = 0.0f;
+      q[dim - 1] = 0;
+      distance = quantized ? vub_compute_sq8_euclidean_distance(a, q, dim, 1.0)
+                           : vub_compute_euclidean_distance(a, b, dim);
+      if (!relative_distance(distance, (double)scales[sample]))
+        return 0;
+
+      if (quantized) {
+        memset(a, 0, sizeof(a));
+        a[dim - 1] = scales[sample];
+        distance = vub_compute_sq8_euclidean_distance(a, q, dim, 0.0);
+        if (!relative_distance(distance, (double)scales[sample]))
+          return 0;
+      } else if (vub_compute_euclidean_distance(a, a, dim) != 0.0f) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int euclidean_underflow_ranking(void) {
+  const int dimensions[] = {1, 17, 33, 129};
+  const float scales[] = {1e-23f, 1e-30f, nextafterf(0.0f, 1.0f)};
+  float query[129] = {0}, near_vector[129], far_vector[129];
+  int n, sample, i;
+  for (n = 0; n < (int)(sizeof(dimensions) / sizeof(dimensions[0])); n++) {
+    for (sample = 0; sample < (int)(sizeof(scales) / sizeof(scales[0]));
+         sample++) {
+      int dim = dimensions[n];
+      for (i = 0; i < dim; i++) {
+        near_vector[i] = scales[sample];
+        far_vector[i] = 2.0f * scales[sample];
+      }
+      vub_config_t config = {
+          .dimension = dim, .max_entries = 2, .metric = VUB_METRIC_EUCLIDEAN};
+      vub_ctx_t *ctx = vub_init(&config);
+      if (!ctx)
+        return 0;
+      vub_segment_t segment = {.vector = near_vector, .boost = 1.0f};
+      int okay = vub_insert_segments(ctx, "near", &segment, 1, NULL, 0) == 0;
+      segment.vector = far_vector;
+      okay &= vub_insert_segments(ctx, "far", &segment, 1, NULL, 0) == 0;
+      okay &= vub_compact_index(ctx) == 0;
+      int mode;
+      for (mode = 0; mode < 3; mode++) {
+        vub_query_result_t result = {0};
+        int count = mode == 0   ? vub_query_exact(ctx, query, NULL, 1, &result)
+                    : mode == 1 ? vub_query_sq8(ctx, query, NULL, 1, &result)
+                                : vub_query_hnsw(ctx, query, NULL, 1, &result);
+        okay &= count == 1 && result.id && strcmp(result.id, "near") == 0 &&
+                relative_distance(result.score,
+                                  reference_euclidean(query, near_vector, dim));
+        vub_query_results_free(&result, count);
+      }
+      vub_destroy(ctx);
+      if (!okay)
+        return 0;
+    }
+  }
+  return 1;
+}
+
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t init_condition = PTHREAD_COND_INITIALIZER;
 static int init_start;
@@ -303,7 +398,7 @@ static int float_overflow_fallbacks(void) {
 }
 
 int main(void) {
-  printf("1..17\n");
+  printf("1..20\n");
   check(concurrent_initialization(),
         "independent contexts initialize concurrently");
   check(math_dimensions(0.25f),
@@ -321,6 +416,12 @@ int main(void) {
         "mixed vector magnitudes avoid overflowing cosine normalization");
   check(float_overflow_fallbacks(),
         "dot and Euclidean kernels fall back to double on float overflow");
+  check(euclidean_underflow_dimensions(0),
+        "Euclidean distances survive underflow across SIMD widths and tails");
+  check(euclidean_underflow_dimensions(1),
+        "SQ8 distances survive underflow across SIMD widths and tails");
+  check(euclidean_underflow_ranking(),
+        "exact, SQ8, and HNSW rank tiny Euclidean distances");
   check(query_extremes(1e20f, 2), "all cosine query paths rank large vectors");
   check(query_extremes(1e-30f, 2), "all cosine query paths rank tiny vectors");
   check(query_extremes(FLT_MAX, 33),

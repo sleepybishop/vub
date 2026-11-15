@@ -17,6 +17,12 @@ and metadata; release them with `vub_query_result_free` or
 `vub_query_results_free`. Entries returned by `vub_find` are borrowed and must
 not be modified or freed by the caller.
 
+Recent queries visit documents in reverse insertion order and each document's
+segments in reverse append order, breaking score ties in that same order.
+Replacement and append preserve a document's position; deleting and reinserting
+it makes it newest. This ordering survives deletion, compaction, bulk loading,
+and save/load.
+
 Bulk loading preserves the published view present at `vub_begin_bulk_load`.
 Queries, lookup, count, and save keep observing that view until
 `vub_end_bulk_load` succeeds, including when the batch replaces or deletes
@@ -35,9 +41,10 @@ use `vub_query_exact` for guaranteed exhaustive ranking.
 SQ8 uses symmetric signed `int8_t` quantization with a per-segment `absmax / 127`
 scale and cached dequantized norm, preserving orthogonality and arbitrary vector
 magnitudes without `[-1, 1]` clipping. Exact cosine, dot-product, and Euclidean
-kernels fall back to `double` intermediates when `float` overflows. Positive
-segment boosts (`boost > 1`) improve ranking across all metrics and negative
-scores; negative boosts are rejected.
+kernels fall back to `double` intermediates when `float` overflows, and cosine,
+Euclidean, and SQ8 Euclidean kernels also fall back when `float` underflows.
+Positive segment boosts (`boost > 1`) improve ranking across all metrics and
+negative scores; negative boosts are rejected.
 
 Arena allocations are 16-byte aligned and rewound on failed writes, while
 committed arena storage is retained until load or destroy. Index compaction

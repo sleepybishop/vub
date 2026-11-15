@@ -16,7 +16,9 @@ subtest 'parser regressions' => sub {
     print map { "# $_\n" } split /\n/, $output;
     is($status, 0, 'support regression executable succeeds');
     unlike($output, qr/^not ok/m, 'all support assertions pass');
-    like($output, qr/^ok 22 -/m, 'support executable reaches its final assertion');
+    my ($plan) = $output =~ /^1\.\.(\d+)$/m;
+    ok(defined $plan && $output =~ /^ok \Q$plan\E -/m,
+       'support executable reaches its final assertion');
 };
 
 my $original = getcwd();

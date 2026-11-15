@@ -148,6 +148,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath);
 /* sparse time-series sequence functions */
 int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
                         const vub_seq_event_t *events, int event_count);
+/* returns -1 on invalid args or alignments outside int64_t/float range */
 int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
                        int query_event_count, float time_bin_width, int top_k,
                        vub_query_result_t *results);

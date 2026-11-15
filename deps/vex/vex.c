@@ -225,6 +225,60 @@ int vex_parse_text(const char *filepath, int dimension, vex_segment_t *segments,
   return seg_count;
 }
 
+typedef struct {
+  FILE *file;
+  unsigned char buf[32];
+  int count;
+} code_stream_t;
+
+static int stream_getc(code_stream_t *stream) {
+  if (stream->count > 0) {
+    return stream->buf[--stream->count];
+  }
+  return fgetc(stream->file);
+}
+
+static void stream_ungetc(code_stream_t *stream, int c) {
+  if (c != EOF && stream->count < (int)sizeof(stream->buf)) {
+    stream->buf[stream->count++] = (unsigned char)c;
+  }
+}
+
+static int raw_string_prefix(const char *prefix, int length) {
+  return (length == 1 && prefix[0] == 'R') ||
+         (length == 2 && prefix[1] == 'R' &&
+          (prefix[0] == 'u' || prefix[0] == 'U' || prefix[0] == 'L')) ||
+         (length == 3 && memcmp(prefix, "u8R", 3) == 0);
+}
+
+/* probe <=16 delimiter chars before '('; rewind on ordinary strings */
+static int try_raw_string_open(code_stream_t *stream, char *delimiter,
+                               int *delimiter_length) {
+  unsigned char probe[17];
+  int count = 0;
+  while (count <= 16) {
+    int ch = stream_getc(stream);
+    if (ch == EOF) {
+      break;
+    }
+    probe[count++] = (unsigned char)ch;
+    if (ch == '(') {
+      *delimiter_length = count - 1;
+      if (*delimiter_length > 0) {
+        memcpy(delimiter, probe, (size_t)*delimiter_length);
+      }
+      return 1;
+    }
+    if (count > 16 || ch <= ' ' || ch >= 127 || ch == ')' || ch == '\\') {
+      break;
+    }
+  }
+  while (count > 0) {
+    stream_ungetc(stream, probe[--count]);
+  }
+  return 0;
+}
+
 /* parse C/C++ source code file into block-level segments */
 int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
                    int max_segments) {
@@ -242,14 +296,24 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
     return -2;
   }
 
+  code_stream_t stream = {.file = f};
   int depth = 0;
   int current_line = 1;
   int current_col = 1;
   int char_offset = 0;
+  /* in C files, R may be a macro before an ordinary string */
+  const char *extension = strrchr(filepath, '.');
+  int allow_raw_strings = !extension || strcmp(extension, ".c") != 0;
 
   int in_comment = 0; /* 1: block comment, 2: line comment */
   int quote = 0;
   int escape = 0;
+  int raw_string = 0;
+  char raw_delimiter[16];
+  int raw_length = 0;
+  int raw_match = 0;
+  char literal_prefix[3];
+  int literal_prefix_length = 0;
   enum {
     CODE_TOKEN_NONE,
     CODE_TOKEN_IDENTIFIER,
@@ -266,18 +330,28 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
   int start_offset = 0;
 
   int c;
-  while ((c = fgetc(f)) != EOF) {
+  while ((c = stream_getc(&stream)) != EOF) {
     char_offset++;
 
-    if (in_comment == 1) {
+    if (raw_string) {
+      if (raw_match > 0 && raw_match <= raw_length &&
+          c == raw_delimiter[raw_match - 1]) {
+        raw_match++;
+      } else if (raw_match == raw_length + 1 && c == '"') {
+        raw_string = 0;
+        raw_match = 0;
+      } else {
+        raw_match = c == ')' ? 1 : 0;
+      }
+    } else if (in_comment == 1) {
       if (c == '*') {
-        int next = fgetc(f);
+        int next = stream_getc(&stream);
         if (next == '/') {
           char_offset++;
           current_col++;
           in_comment = 0;
         } else if (next != EOF) {
-          ungetc(next, f);
+          stream_ungetc(&stream, next);
         }
       }
     } else if (in_comment == 2) {
@@ -294,7 +368,7 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
       }
     } else {
       if (c == '/') {
-        int next = fgetc(f);
+        int next = stream_getc(&stream);
         if (next == '*' || next == '/') {
           char_offset++;
           current_col++;
@@ -307,19 +381,20 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
           }
           goto track_char;
         } else if (next != EOF) {
-          ungetc(next, f);
+          stream_ungetc(&stream, next);
         }
       }
 
       /* track preprocessing numbers so C++ digit separators stay intact */
       int separator = 0;
+      int identifier_before = token == CODE_TOKEN_IDENTIFIER;
       if (token == CODE_TOKEN_NUMBER) {
         if (c == '\'') {
-          int next = fgetc(f);
+          int next = stream_getc(&stream);
           separator =
               next != EOF && (isalnum((unsigned char)next) || next == '_');
           if (next != EOF) {
-            ungetc(next, f);
+            stream_ungetc(&stream, next);
           }
         }
         int exponent_sign =
@@ -339,13 +414,24 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
         } else if (isalpha((unsigned char)c) || c == '_') {
           token = CODE_TOKEN_IDENTIFIER;
         } else if (c == '.') {
-          int next = fgetc(f);
+          int next = stream_getc(&stream);
           if (next != EOF) {
             if (isdigit((unsigned char)next)) {
               token = CODE_TOKEN_NUMBER;
             }
-            ungetc(next, f);
+            stream_ungetc(&stream, next);
           }
+        }
+      }
+      if (token == CODE_TOKEN_IDENTIFIER) {
+        if (!identifier_before) {
+          literal_prefix_length = 0;
+        }
+        if (literal_prefix_length < (int)sizeof(literal_prefix)) {
+          literal_prefix[literal_prefix_length] = (char)c;
+        }
+        if (literal_prefix_length <= (int)sizeof(literal_prefix)) {
+          literal_prefix_length++;
         }
       }
       previous = c;
@@ -354,7 +440,16 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
       }
 
       if (c == '"' || c == '\'') {
-        quote = c;
+        if (allow_raw_strings && c == '"' && identifier_before &&
+            raw_string_prefix(literal_prefix, literal_prefix_length) &&
+            try_raw_string_open(&stream, raw_delimiter, &raw_length)) {
+          raw_string = 1;
+          raw_match = 0;
+          char_offset += raw_length + 1;
+          current_col += raw_length + 1;
+        } else {
+          quote = c;
+        }
         token = CODE_TOKEN_NONE;
         if (word_idx > 0 && depth > 0) {
           word[word_idx] = '\0';

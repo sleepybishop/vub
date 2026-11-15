@@ -18,6 +18,12 @@ static int float_accumulation_safe(double magnitude, int dim) {
          magnitude <= (double)FLT_MAX / 8.0;
 }
 
+/* check squared distance in double so sqrtf cannot hide float underflow */
+static int float_distance_safe(float distance, int dim) {
+  return isfinite(distance) && (double)distance * (double)distance >=
+                                   (double)FLT_MIN * (dim > 0 ? dim : 1) * 8.0;
+}
+
 static float clamp_finite_float(double value) {
   if (value > (double)FLT_MAX)
     return FLT_MAX;
@@ -696,7 +702,7 @@ float vub_compute_euclidean_distance(const float *a, const float *b, int dim) {
     return 0.0f;
   ensure_math_dispatch();
   float dist = fn_compute_euclidean_distance(a, b, dim);
-  if (isfinite(dist)) {
+  if (float_distance_safe(dist, dim)) {
     return dist;
   }
   double wide_sum = 0.0;
@@ -833,7 +839,7 @@ float vub_compute_sq8_euclidean_distance(const float *a, const int8_t *q,
   if (scale == 0.0 ||
       (scale >= (double)FLT_MIN * 256.0 && scale <= (double)FLT_MAX / 256.0)) {
     float dist = fn_compute_sq8_euclidean_distance(a, q, dim, (float)scale);
-    if (isfinite(dist)) {
+    if (float_distance_safe(dist, dim)) {
       return dist;
     }
   }

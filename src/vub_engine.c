@@ -24,6 +24,11 @@ typedef struct vub_id_slot {
 } vub_id_slot_t;
 
 typedef struct {
+  int older;
+  int newer;
+} vub_recency_slot_t;
+
+typedef struct {
   const vub_entry_t *entry;
   const char *tag;
   int entry_idx;
@@ -71,6 +76,9 @@ struct vub_ctx {
   vub_metric_t metric;
   vub_entry_t **entries;
   vub_arena_t *arena;
+  vub_recency_slot_t *recency;
+  int oldest_entry;
+  int newest_entry;
 
   vub_id_slot_t *id_table;
   size_t id_table_capacity;
@@ -109,6 +117,7 @@ static void vub_read_snapshot_free(vub_ctx_t *snapshot) {
   if (!snapshot)
     return;
   free(snapshot->entries);
+  free(snapshot->recency);
   free(snapshot->id_table);
   free(snapshot->hnsw_delta_entries);
   free(snapshot);
@@ -457,6 +466,45 @@ static void vub_maybe_compact_hnsw(vub_ctx_t *ctx) {
   }
 }
 
+/* keep insertion order independent of packed entry slot moves */
+static void vub_recency_append(vub_ctx_t *ctx, int slot) {
+  ctx->recency[slot] =
+      (vub_recency_slot_t){.older = ctx->newest_entry, .newer = -1};
+  if (ctx->newest_entry >= 0) {
+    ctx->recency[ctx->newest_entry].newer = slot;
+  } else {
+    ctx->oldest_entry = slot;
+  }
+  ctx->newest_entry = slot;
+}
+
+static void vub_recency_remove(vub_ctx_t *ctx, int slot, int last_slot) {
+  vub_recency_slot_t removed = ctx->recency[slot];
+  if (removed.older >= 0) {
+    ctx->recency[removed.older].newer = removed.newer;
+  } else {
+    ctx->oldest_entry = removed.newer;
+  }
+  if (removed.newer >= 0) {
+    ctx->recency[removed.newer].older = removed.older;
+  } else {
+    ctx->newest_entry = removed.older;
+  }
+  if (slot != last_slot) {
+    ctx->recency[slot] = ctx->recency[last_slot];
+    if (ctx->recency[slot].older >= 0) {
+      ctx->recency[ctx->recency[slot].older].newer = slot;
+    } else {
+      ctx->oldest_entry = slot;
+    }
+    if (ctx->recency[slot].newer >= 0) {
+      ctx->recency[ctx->recency[slot].newer].older = slot;
+    } else {
+      ctx->newest_entry = slot;
+    }
+  }
+}
+
 vub_ctx_t *vub_init(const vub_config_t *config) {
   if (!config || config->dimension <= 0 || config->max_entries <= 0 ||
       config->metric < VUB_METRIC_COSINE ||
@@ -469,6 +517,7 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       (config->hnsw_m > 0 && config->hnsw_ef_construction > 0 &&
        config->hnsw_ef_construction < config->hnsw_m) ||
       (size_t)config->dimension > SIZE_MAX / sizeof(float) ||
+      (size_t)config->max_entries > SIZE_MAX / sizeof(vub_recency_slot_t) ||
       (size_t)config->max_entries > SIZE_MAX / sizeof(vub_entry_t *)) {
     return NULL;
   }
@@ -495,6 +544,8 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       config->hnsw_delta_limit > 0 ? config->hnsw_delta_limit : 4096;
 
   ctx->entries = calloc((size_t)config->max_entries, sizeof(vub_entry_t *));
+  ctx->recency = malloc((size_t)config->max_entries * sizeof(*ctx->recency));
+  ctx->oldest_entry = ctx->newest_entry = -1;
   ctx->id_table =
       vub_id_table_create(config->max_entries, &ctx->id_table_capacity);
   ctx->hnsw_delta_entries =
@@ -503,13 +554,14 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       calloc((size_t)config->max_entries, sizeof(*ctx->hnsw_delta_queued));
   ctx->arena = vub_arena_create(4 * 1024 * 1024);
 
-  if (!ctx->entries || !ctx->id_table || !ctx->hnsw_delta_entries ||
-      !ctx->hnsw_delta_queued || !ctx->arena) {
+  if (!ctx->entries || !ctx->recency || !ctx->id_table ||
+      !ctx->hnsw_delta_entries || !ctx->hnsw_delta_queued || !ctx->arena) {
     vub_arena_destroy(ctx->arena);
     free(ctx->hnsw_delta_queued);
     free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
+    free(ctx->recency);
     free(ctx);
     return NULL;
   }
@@ -569,6 +621,7 @@ static int vub_delete_internal(vub_ctx_t *ctx, const char *id) {
   }
 
   (void)vub_id_table_remove(ctx, id);
+  vub_recency_remove(ctx, idx, last_idx);
   if (!ctx->bulk_loading) {
     vub_delta_remove_slot(ctx, idx);
     if (idx != last_idx) {
@@ -717,6 +770,7 @@ int vub_insert_segments(vub_ctx_t *ctx, const char *id,
     target_idx = ctx->current_count++;
     ctx->entries[target_idx] = entry;
     vub_id_table_insert(ctx, entry->id, target_idx);
+    vub_recency_append(ctx, target_idx);
     ret = 0;
   }
 
@@ -750,18 +804,23 @@ int vub_begin_bulk_load(vub_ctx_t *ctx) {
   snapshot->entries =
       malloc((size_t)(ctx->current_count ? ctx->current_count : 1) *
              sizeof(*snapshot->entries));
+  snapshot->recency =
+      malloc((size_t)(ctx->current_count ? ctx->current_count : 1) *
+             sizeof(*snapshot->recency));
   snapshot->id_table =
       malloc(ctx->id_table_capacity * sizeof(*snapshot->id_table));
   snapshot->hnsw_delta_entries = malloc(
       (size_t)(ctx->hnsw_delta_entry_count ? ctx->hnsw_delta_entry_count : 1) *
       sizeof(*snapshot->hnsw_delta_entries));
-  if (!snapshot->entries || !snapshot->id_table ||
+  if (!snapshot->entries || !snapshot->recency || !snapshot->id_table ||
       !snapshot->hnsw_delta_entries) {
     vub_read_snapshot_free(snapshot);
     return -2;
   }
   memcpy(snapshot->entries, ctx->entries,
          (size_t)ctx->current_count * sizeof(*snapshot->entries));
+  memcpy(snapshot->recency, ctx->recency,
+         (size_t)ctx->current_count * sizeof(*snapshot->recency));
   memcpy(snapshot->id_table, ctx->id_table,
          ctx->id_table_capacity * sizeof(*snapshot->id_table));
   memcpy(snapshot->hnsw_delta_entries, ctx->hnsw_delta_entries,
@@ -804,8 +863,20 @@ int vub_compact_index(vub_ctx_t *ctx) {
 typedef struct {
   int entry_idx;
   int segment_idx;
+  uint64_t order;
   float score;
 } temp_score_t;
+
+static int temp_score_tiebreak(const temp_score_t *ta, const temp_score_t *tb) {
+  if (ta->order != tb->order) {
+    return (ta->order > tb->order) - (ta->order < tb->order);
+  }
+  if (ta->entry_idx != tb->entry_idx) {
+    return (ta->entry_idx > tb->entry_idx) - (ta->entry_idx < tb->entry_idx);
+  }
+  return (ta->segment_idx > tb->segment_idx) -
+         (ta->segment_idx < tb->segment_idx);
+}
 
 static int compare_scores_desc(const void *a, const void *b) {
   const temp_score_t *ta = (const temp_score_t *)a;
@@ -813,11 +884,7 @@ static int compare_scores_desc(const void *a, const void *b) {
   if (ta->score != tb->score) {
     return (tb->score > ta->score) - (tb->score < ta->score);
   }
-  if (ta->entry_idx != tb->entry_idx) {
-    return (ta->entry_idx > tb->entry_idx) - (ta->entry_idx < tb->entry_idx);
-  }
-  return (ta->segment_idx > tb->segment_idx) -
-         (ta->segment_idx < tb->segment_idx);
+  return temp_score_tiebreak(ta, tb);
 }
 
 static int compare_scores_asc(const void *a, const void *b) {
@@ -826,17 +893,16 @@ static int compare_scores_asc(const void *a, const void *b) {
   if (ta->score != tb->score) {
     return (ta->score > tb->score) - (ta->score < tb->score);
   }
-  if (ta->entry_idx != tb->entry_idx) {
-    return (ta->entry_idx > tb->entry_idx) - (ta->entry_idx < tb->entry_idx);
-  }
-  return (ta->segment_idx > tb->segment_idx) -
-         (ta->segment_idx < tb->segment_idx);
+  return temp_score_tiebreak(ta, tb);
 }
 
 static int temp_score_is_better(vub_metric_t metric, const temp_score_t *a,
                                 const temp_score_t *b) {
-  return metric == VUB_METRIC_EUCLIDEAN ? a->score < b->score
-                                        : a->score > b->score;
+  if (a->score != b->score) {
+    return metric == VUB_METRIC_EUCLIDEAN ? a->score < b->score
+                                          : a->score > b->score;
+  }
+  return temp_score_tiebreak(a, b) < 0;
 }
 
 /* maintain a heap whose root is the worst retained score */
@@ -1043,9 +1109,11 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
           : 0.0;
   int retained = 0;
   int early_terminated = 0;
+  uint64_t visit_order = 0;
   int e, s;
 
-  for (e = entry_count - 1; e >= 0 && !early_terminated; e--) {
+  for (e = ctx->newest_entry; e >= 0 && !early_terminated;
+       e = ctx->recency[e].older) {
     vub_entry_t *entry = ctx->entries[e];
     for (s = entry->segment_count - 1; s >= 0; s--) {
       vub_segment_t *seg = &entry->segments[s];
@@ -1056,7 +1124,10 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
       float raw_score = vub_score_segment(ctx->metric, ctx->dimension,
                                           query_vector, query_norm, seg);
       float score = vub_apply_boost(ctx->metric, raw_score, seg->boost);
-      temp_score_t item = {.entry_idx = e, .segment_idx = s, .score = score};
+      temp_score_t item = {.entry_idx = e,
+                           .segment_idx = s,
+                           .order = visit_order++,
+                           .score = score};
       vub_top_k_push(heap, &retained, top_k, item, ctx->metric);
 
       if (early_term_threshold > 0.0f) {
@@ -1129,7 +1200,7 @@ int vub_save(vub_ctx_t *ctx, const char *filepath) {
     goto save_failed;
   }
 
-  for (i = 0; i < ctx->current_count; i++) {
+  for (i = ctx->oldest_entry; i >= 0; i = ctx->recency[i].newer) {
     vub_entry_t *entry = ctx->entries[i];
     size_t raw_id_len = strlen(entry->id);
     if (raw_id_len > (size_t)INT32_MAX) {
@@ -1511,6 +1582,11 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   ctx->published_count = loaded_count;
   ctx->metric = (vub_metric_t)metric;
 
+  ctx->oldest_entry = ctx->newest_entry = -1;
+  for (i = 0; i < loaded_count; i++) {
+    vub_recency_append(ctx, i);
+  }
+
   munmap(map_base, (size_t)st.st_size);
 
   vub_publish_indexes(ctx, new_hnsw, new_inv);
@@ -1536,6 +1612,7 @@ void vub_destroy(vub_ctx_t *ctx) {
   free(ctx->hnsw_delta_entries);
   free(ctx->id_table);
   free(ctx->entries);
+  free(ctx->recency);
   vub_arena_destroy(ctx->arena);
   free(ctx);
 }
@@ -1604,6 +1681,7 @@ int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
     target_idx = ctx->current_count++;
     ctx->entries[target_idx] = entry;
     vub_id_table_insert(ctx, entry->id, target_idx);
+    vub_recency_append(ctx, target_idx);
     ret = 0;
   }
 
@@ -1617,21 +1695,26 @@ int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
 
 typedef struct {
   int entry_idx;
-  int time_bin;
-  int count;
+  int64_t time_bin;
+  uint64_t count;
 } local_bin_match_t;
 
 static int compare_bin_matches_desc(const void *a, const void *b) {
   const local_bin_match_t *ma = (const local_bin_match_t *)a;
   const local_bin_match_t *mb = (const local_bin_match_t *)b;
   if (mb->count != ma->count) {
-    return mb->count - ma->count;
+    return mb->count > ma->count ? 1 : -1;
   }
-  return ma->entry_idx - mb->entry_idx;
+  if (ma->entry_idx != mb->entry_idx) {
+    return (ma->entry_idx > mb->entry_idx) - (ma->entry_idx < mb->entry_idx);
+  }
+  return (ma->time_bin > mb->time_bin) - (ma->time_bin < mb->time_bin);
 }
 
-static uint32_t match_bin_hash(int entry_idx, int time_bin) {
-  return murmur3_32_int((uint32_t)entry_idx, (uint32_t)time_bin);
+static uint32_t match_bin_hash(int entry_idx, int64_t time_bin) {
+  uint64_t bits = (uint64_t)time_bin;
+  uint32_t bin_hash = murmur3_32_int((uint32_t)bits, (uint32_t)(bits >> 32));
+  return murmur3_32_int((uint32_t)entry_idx, bin_hash);
 }
 
 static void match_table_init_slots(local_bin_match_t *table, int capacity) {
@@ -1644,13 +1727,17 @@ static void match_table_init_slots(local_bin_match_t *table, int capacity) {
 }
 
 static int match_table_insert(local_bin_match_t **table_ptr, int *capacity_ptr,
-                              int *count_ptr, int entry_idx, int time_bin) {
+                              int *count_ptr, int entry_idx, int64_t time_bin,
+                              uint64_t votes) {
   int capacity = *capacity_ptr;
   if ((size_t)(*count_ptr + 1) * 10 >= (size_t)capacity * 7) {
     if (capacity > INT_MAX / 2) {
       return -1;
     }
     int new_capacity = capacity * 2;
+    if ((size_t)new_capacity > SIZE_MAX / sizeof(local_bin_match_t)) {
+      return -1;
+    }
     local_bin_match_t *new_table =
         malloc((size_t)new_capacity * sizeof(*new_table));
     if (!new_table) {
@@ -1681,14 +1768,15 @@ static int match_table_insert(local_bin_match_t **table_ptr, int *capacity_ptr,
   while ((*table_ptr)[slot].entry_idx >= 0) {
     if ((*table_ptr)[slot].entry_idx == entry_idx &&
         (*table_ptr)[slot].time_bin == time_bin) {
-      (*table_ptr)[slot].count++;
+      /* bounded by query_event_count * posting_count */
+      (*table_ptr)[slot].count += votes;
       return 0;
     }
     slot = (slot + 1) & (size_t)(capacity - 1);
   }
   (*table_ptr)[slot].entry_idx = entry_idx;
   (*table_ptr)[slot].time_bin = time_bin;
-  (*table_ptr)[slot].count = 1;
+  (*table_ptr)[slot].count = votes;
   (*count_ptr)++;
   return 0;
 }
@@ -1752,24 +1840,51 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
   match_table_init_slots(matches, matches_capacity);
 
   int q;
-  for (q = 0; q < query_event_count; q++) {
+  for (q = 0; q < query_event_count;) {
+    const vub_seq_event_t *query_event = &query_events[q];
+    int query_end = q + 1;
+    while (query_end < query_event_count &&
+           query_events[query_end].feature_hash == query_event->feature_hash &&
+           query_events[query_end].timestamp == query_event->timestamp) {
+      query_end++;
+    }
+    uint64_t query_repeats = (uint64_t)(query_end - q);
+    q = query_end;
     int first = 0, range_count = 0;
-    vub_seq_posting_range(ctx->inv_snapshot, query_events[q].feature_hash,
-                          &first, &range_count);
+    vub_seq_posting_range(ctx->inv_snapshot, query_event->feature_hash, &first,
+                          &range_count);
     /* skip high-frequency noise hashes deterministically when configured */
     if (ctx->max_hash_frequency > 0 && range_count > ctx->max_hash_frequency) {
       continue;
     }
     int p;
-    for (p = 0; p < range_count; p++) {
+    for (p = 0; p < range_count;) {
       const vub_seq_posting_t *posting =
           &ctx->inv_snapshot->postings[first + p];
+      /* collapse identical sorted postings into one bin vote run */
+      int posting_end = p + 1;
+      while (posting_end < range_count &&
+             ctx->inv_snapshot->postings[first + posting_end].entry_idx ==
+                 posting->entry_idx &&
+             ctx->inv_snapshot->postings[first + posting_end].timestamp ==
+                 posting->timestamp) {
+        posting_end++;
+      }
+      uint64_t votes = query_repeats * (uint64_t)(posting_end - p);
+      p = posting_end;
       double bin_value =
-          round((double)(posting->timestamp - query_events[q].timestamp) /
+          round(((double)posting->timestamp - (double)query_event->timestamp) /
                 (double)time_bin_width);
-      if (bin_value >= INT_MIN && bin_value <= INT_MAX &&
-          match_table_insert(&matches, &matches_capacity, &matches_count,
-                             posting->entry_idx, (int)bin_value) != 0) {
+      double offset = bin_value * (double)time_bin_width;
+      /* INT64_MAX rounds to 2^63 in double, so upper bound is exclusive */
+      if (!isfinite(bin_value) || bin_value < -0x1p63 || bin_value >= 0x1p63 ||
+          offset < -(double)FLT_MAX || offset > (double)FLT_MAX) {
+        free(matches);
+        return -1;
+      }
+      if (match_table_insert(&matches, &matches_capacity, &matches_count,
+                             posting->entry_idx, (int64_t)bin_value,
+                             votes) != 0) {
         free(matches);
         return -2;
       }
@@ -1801,7 +1916,8 @@ int vub_match_sequence(vub_ctx_t *ctx, const vub_seq_event_t *query_events,
         return -2;
       }
       results[m].score = (float)matches[m].count / (float)query_event_count;
-      results[m].start_time = (float)matches[m].time_bin * time_bin_width;
+      results[m].start_time =
+          (float)((double)matches[m].time_bin * (double)time_bin_width);
       results[m].end_time = results[m].start_time;
     }
   }
@@ -2888,9 +3004,10 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
                           ? vub_score_segment(rctx->metric, rctx->dimension,
                                               query_vector, query_norm, seg)
                           : t_hnsw_workspace->candidates[i].score;
-    scores[idx].entry_idx = gnode->entry_idx;
-    scores[idx].segment_idx = gnode->segment_idx;
-    scores[idx].score = vub_apply_boost(rctx->metric, raw_score, seg->boost);
+    scores[idx] = (temp_score_t){
+        .entry_idx = gnode->entry_idx,
+        .segment_idx = gnode->segment_idx,
+        .score = vub_apply_boost(rctx->metric, raw_score, seg->boost)};
     idx++;
   }
 
@@ -2906,9 +3023,10 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
           &posting->entry->segments[posting->segment_idx];
       float raw_score = vub_score_segment(rctx->metric, rctx->dimension,
                                           query_vector, query_norm, seg);
-      scores[idx].entry_idx = posting->entry_idx;
-      scores[idx].segment_idx = posting->segment_idx;
-      scores[idx].score = vub_apply_boost(rctx->metric, raw_score, seg->boost);
+      scores[idx] = (temp_score_t){
+          .entry_idx = posting->entry_idx,
+          .segment_idx = posting->segment_idx,
+          .score = vub_apply_boost(rctx->metric, raw_score, seg->boost)};
       idx++;
     }
   }
@@ -2930,9 +3048,10 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
       }
       float raw_score = vub_score_segment(rctx->metric, rctx->dimension,
                                           query_vector, query_norm, seg);
-      scores[idx].entry_idx = e;
-      scores[idx].segment_idx = s;
-      scores[idx].score = vub_apply_boost(rctx->metric, raw_score, seg->boost);
+      scores[idx] = (temp_score_t){
+          .entry_idx = e,
+          .segment_idx = s,
+          .score = vub_apply_boost(rctx->metric, raw_score, seg->boost)};
       idx++;
     }
   }

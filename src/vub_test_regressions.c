@@ -164,6 +164,133 @@ static int colliding_ids(void) {
   return okay;
 }
 
+static int recent_order_is(vub_ctx_t *c, const char *const *ids, int expected) {
+  float q[2] = {0, 0};
+  vub_query_result_t results[8] = {{0}};
+  int n = vub_query_recent(c, q, NULL, 8, 0.0f, results);
+  int okay = n == expected;
+  for (int i = 0; i < n && okay; i++) {
+    okay &= results[i].id && strcmp(results[i].id, ids[i]) == 0;
+  }
+  vub_query_results_free(results, n);
+  return okay;
+}
+
+static int recent_is(vub_ctx_t *c, const char *id) {
+  float q[2] = {0, 0};
+  vub_query_result_t result = {0};
+  int n = vub_query_recent(c, q, NULL, 1, 0.1f, &result);
+  int okay = id ? n == 1 && strcmp(result.id, id) == 0 : n == 0;
+  vub_query_results_free(&result, n);
+  return okay;
+}
+
+static int recent_slot_reuse(void) {
+  vub_ctx_t *c = context(8);
+  if (!c)
+    return 0;
+  int born[8] = {0};
+  unsigned int state = 17;
+  int okay = 1;
+  for (int turn = 1; turn <= 512 && okay; turn++) {
+    state = state * 1664525U + 1013904223U;
+    int key = (int)((state >> 16) % 8);
+    char id[32];
+    snprintf(id, sizeof(id), "entry-%d", key);
+    if (born[key] && (state & 1)) {
+      okay = vub_delete(c, id) == 0;
+      born[key] = 0;
+    } else {
+      okay = insert(c, id, 0) == (born[key] ? 1 : 0);
+      if (!born[key])
+        born[key] = turn;
+    }
+    int order[8];
+    int count = 0;
+    for (int i = 0; i < 8; i++) {
+      if (born[i]) {
+        int pos = count++;
+        while (pos > 0 && born[i] > born[order[pos - 1]]) {
+          order[pos] = order[pos - 1];
+          pos--;
+        }
+        order[pos] = i;
+      }
+    }
+    char names[8][32];
+    const char *expected[8];
+    for (int i = 0; i < count; i++) {
+      snprintf(names[i], sizeof(names[i]), "entry-%d", order[i]);
+      expected[i] = names[i];
+    }
+    okay &= recent_is(c, count > 0 ? expected[0] : NULL) &&
+            recent_order_is(c, expected, count);
+  }
+  vub_destroy(c);
+  return okay;
+}
+
+static int recent_snapshots(const char *path) {
+  vub_ctx_t *c = context(8), *loaded = context(8);
+  if (!c || !loaded) {
+    vub_destroy(c);
+    vub_destroy(loaded);
+    return 0;
+  }
+  const char *two_newest[] = {"newest", "middle"};
+  const char *staged_pair[] = {"staged", "middle"};
+  int okay = insert(c, "oldest", 0) == 0 && insert(c, "middle", 0) == 0 &&
+             insert(c, "newest", 0) == 0 && recent_is(c, "newest") &&
+             vub_delete(c, "oldest") == 0 && recent_is(c, "newest") &&
+             recent_order_is(c, two_newest, 2) && vub_compact_index(c) == 0 &&
+             recent_is(c, "newest") && recent_order_is(c, two_newest, 2);
+  okay &= vub_save(c, path) == 0 && vub_load(loaded, path) == 0 &&
+          recent_is(loaded, "newest") && recent_order_is(loaded, two_newest, 2);
+  okay &= vub_begin_bulk_load(c) == 0 && vub_delete(c, "newest") == 0 &&
+          insert(c, "staged", 0) == 0 && recent_is(c, "newest") &&
+          recent_order_is(c, two_newest, 2);
+  okay &= vub_save(c, path) == 0 && vub_load(loaded, path) == 0 &&
+          recent_is(loaded, "newest") && recent_order_is(loaded, two_newest, 2);
+  fail_at(1);
+  int rc = vub_end_bulk_load(c);
+  stop_failure();
+  okay &= rc == -2 && recent_is(c, "newest") && vub_end_bulk_load(c) == 0 &&
+          recent_is(c, "staged") && recent_order_is(c, staged_pair, 2);
+  /* verify heap eviction keeps the newer tie when a stronger older doc hits */
+  float strong_vec[2] = {1, 0};
+  vub_segment_t strong_seg = {.vector = strong_vec, .start_offset = 9};
+  okay &= vub_delete(c, "staged") == 0 && vub_delete(c, "middle") == 0 &&
+          vub_insert_segments(c, "best-old", &strong_seg, 1, NULL, 0) == 0 &&
+          insert(c, "tie-old", 0) == 0 && insert(c, "tie-new", 0) == 0;
+  vub_query_result_t top2[2] = {{0}};
+  int top2_count = vub_query_recent(c, strong_vec, NULL, 2, 0.0f, top2);
+  okay &= top2_count == 2 && strcmp(top2[0].id, "best-old") == 0 &&
+          strcmp(top2[1].id, "tie-new") == 0;
+  vub_query_results_free(top2, top2_count);
+  okay &= vub_delete(c, "best-old") == 0 && vub_delete(c, "tie-old") == 0 &&
+          vub_delete(c, "tie-new") == 0;
+  float vector[2] = {0, 0};
+  vub_segment_t segment = {.vector = vector, .start_offset = 7};
+  okay &= insert(c, "middle", 0) == 0 && insert(c, "staged", 0) == 0 &&
+          insert(c, "middle", 0) == 1 &&
+          vub_append_segment(c, "middle", &segment) == 0 &&
+          recent_is(c, "staged") && vub_delete(c, "staged") == 0;
+  vub_query_result_t segs[2] = {{0}};
+  int seg_count = vub_query_recent(c, vector, NULL, 2, 0.0f, segs);
+  okay &=
+      seg_count == 2 && segs[0].start_offset == 7 && segs[1].start_offset == 0;
+  vub_query_results_free(segs, seg_count);
+  okay &= recent_is(c, "middle") && vub_delete(c, "middle") == 0 &&
+          recent_is(c, NULL);
+  vub_seq_event_t event = {.feature_hash = 7, .timestamp = 1};
+  okay &= vub_insert_sequence(c, "sequence", &event, 1) == 0 &&
+          insert(c, "reused", 0) == 0 && recent_is(c, "reused") &&
+          vub_delete(c, "sequence") == 0 && recent_is(c, "reused");
+  vub_destroy(loaded);
+  vub_destroy(c);
+  return okay;
+}
+
 static int bulk_visibility(const char *path) {
   vub_ctx_t *c = context(8), *loaded = context(8);
   if (!c || !loaded) {
@@ -175,7 +302,7 @@ static int bulk_visibility(const char *path) {
   int okay = insert(c, "old", 0) == 0 &&
              vub_insert_sequence(c, "old-sequence", &e, 1) == 0 &&
              vub_compact_index(c) == 0 && insert(c, "delta-old", 0.5f) == 0;
-  for (int n = 1; n <= 4; n++) {
+  for (int n = 1; n <= 5; n++) {
     fail_at(n);
     int rc = vub_begin_bulk_load(c);
     stop_failure();
@@ -451,10 +578,14 @@ int main(void) {
     return 1;
   char path[256];
   snprintf(path, sizeof(path), "%s/state.bin", directory);
-  printf("1..9\n");
+  printf("1..11\n");
   check(delta_reuse(),
         "delta queue stays unique and bounded through slot reuse");
   check(colliding_ids(), "ID collisions remain findable after moving entries");
+  check(recent_slot_reuse(), "recent queries preserve insertion order through "
+                             "deletion and slot reuse");
+  check(recent_snapshots(path),
+        "recency survives compaction, bulk snapshots, retries, and save/load");
   check(bulk_visibility(path),
         "bulk reads retain a stable published view until successful commit");
   check(load_failures(path),
