@@ -23,6 +23,8 @@
 #define VUB_CODE_DEFAULT_DIM 512
 #define VUB_CODE_DEFAULT_MIN_NODES 18
 #define VUB_CODE_DEFAULT_CACHE ".vub-code.idx"
+#define VUB_CODE_MAX_LCS_SIDE 1024
+#define VUB_CODE_MAX_LCS_CELLS (VUB_CODE_MAX_LCS_SIDE * VUB_CODE_MAX_LCS_SIDE)
 
 typedef enum { MODE_AUTO = 0, MODE_AST, MODE_LEXER } parse_mode_t;
 
@@ -42,6 +44,10 @@ typedef struct {
   int parser_used; /* 1: clang ast, 2: lexer, 3: tree-sitter ast */
   dep_rec_t *deps;
   int dep_count;
+  /* lazily populated for source comparisons, never serialized */
+  int first_unit, unit_count;
+  int tokens_loaded;
+  uint32_t *tokens;
 } file_rec_t;
 
 typedef struct {
@@ -63,6 +69,9 @@ typedef struct {
   int seq_count;
   uint32_t *seq_hashes;
   int *seq_lines;
+  int file_index;
+  const uint32_t *tokens; /* borrowed slice of file_rec_t.tokens */
+  int token_count;
   float *raw_vec;
   float *norm_vec;
 } unit_rec_t;
@@ -112,6 +121,7 @@ typedef struct {
   int json_out;
   int sarif_out;
   int no_cache;
+  int no_verify;
   int no_tests;
   int cache_required;
   int skip_cache_write;
@@ -1023,6 +1033,7 @@ static void corpus_free(corpus_t *c) {
   int i;
   for (i = 0; i < c->file_count; i++) {
     free(c->files[i].path);
+    free(c->files[i].tokens);
     dep_list_free(c->files[i].deps, c->files[i].dep_count);
   }
   free(c->files);
@@ -1075,7 +1086,9 @@ static int corpus_add_unit(corpus_t *c, const unit_rec_t *src) {
     c->units = nu;
     c->unit_cap = ncap;
   }
-  c->units[c->unit_count++] = *src;
+  c->units[c->unit_count] = *src;
+  c->units[c->unit_count].file_index = -1;
+  c->unit_count++;
   return 0;
 }
 
@@ -2565,6 +2578,7 @@ static int corpus_build(corpus_t *c, const cli_opts_t *opts, char *const *paths,
         ((opts->mode == MODE_AST && cached.files[ci].parser_used == 2) ||
          (opts->mode != MODE_LEXER && untrackable_deps));
     int final_parser = 2;
+    int first_unit = c->unit_count;
     if (cached_meta_same && !needs_ast_retry &&
         file_deps_valid(&cached.files[ci])) {
       final_parser = cached.files[ci].parser_used;
@@ -2616,6 +2630,12 @@ static int corpus_build(corpus_t *c, const cli_opts_t *opts, char *const *paths,
         }
         continue;
       }
+    }
+    file_rec_t *file = &c->files[c->file_count - 1];
+    file->first_unit = first_unit;
+    file->unit_count = c->unit_count - first_unit;
+    for (int u = first_unit; u < c->unit_count; u++) {
+      c->units[u].file_index = c->file_count - 1;
     }
     if ((opts->mode == MODE_AUTO || opts->mode == MODE_AST) &&
         is_c_cpp_file(fp) && final_parser != 1) {
@@ -2869,6 +2889,213 @@ static int query_unit_neighbors(const corpus_t *c, const float *vec,
   return vub_query_exact(c->vec_ctx, vec, filter_tag, k, results);
 }
 
+static int token_lower_bound(const vex_token_t *tokens, int count, int offset) {
+  int lo = 0, hi = count;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (tokens[mid].offset < offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+/* tokenize the whole file once so nested units share storage and comments,
+ * strings, and language-specific syntax keep their original context */
+static void load_ordered_tokens(const corpus_t *c, file_rec_t *file) {
+  if (file->tokens_loaded) {
+    return;
+  }
+  file->tokens_loaded = 1;
+  if (file->size <= 0 || file->size > INT_MAX) {
+    return;
+  }
+  size_t len, count = 0;
+  char *src = read_entire_file(file->path, &len);
+  vex_token_t *tokens = NULL;
+  if (!src || len != (size_t)file->size ||
+      vex_tokenize_source(file->path, src, len, &tokens, &count) != 0 ||
+      count == 0 || count > INT_MAX) {
+    free(src);
+    free(tokens);
+    return;
+  }
+  file->tokens = malloc(count * sizeof(*file->tokens));
+  if (!file->tokens) {
+    free(src);
+    free(tokens);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    file->tokens[i] = tokens[i].norm_hash;
+  }
+  for (int i = 0; i < file->unit_count; i++) {
+    unit_rec_t *u = &c->units[file->first_unit + i];
+    if (u->start_offset < 0 || u->end_offset <= u->start_offset ||
+        u->end_offset > (int)len) {
+      continue;
+    }
+    int begin = token_lower_bound(tokens, (int)count, u->start_offset);
+    int end = token_lower_bound(tokens, (int)count, u->end_offset);
+    /* skip raw tokens for clang units with directives or macro-expanded bodies
+     * so comparisons rely on the compiled statement sequence instead */
+    if (file->parser_used == 1) {
+      int has_directive = 0;
+      int has_brace = 0;
+      for (int j = begin; j < end; j++) {
+        char ch = src[tokens[j].offset];
+        if (ch == '#') {
+          has_directive = 1;
+          break;
+        }
+        if (ch == '{') {
+          has_brace = 1;
+        }
+      }
+      int tok_span = end - begin;
+      if (has_directive || (strcmp(u->kind, "fn") == 0 && !has_brace) ||
+          (tok_span < INT_MAX / 2 && tok_span * 2 < u->node_count)) {
+        continue;
+      }
+    }
+    u->tokens = file->tokens + begin;
+    u->token_count = end - begin;
+  }
+  free(src);
+  free(tokens);
+}
+
+/* normalized indel similarity, 2 * LCS / (n + m); strip identical ends
+ * before bounding the work; negative means unavailable */
+static float ordered_similarity(const uint32_t *a, int n, const uint32_t *b,
+                                int m) {
+  if (n < m) {
+    return ordered_similarity(b, m, a, n);
+  }
+  if (m <= 0) {
+    return -1.0f;
+  }
+  double total = (double)n + m;
+  int matches = 0;
+  while (m && *a == *b) {
+    a++;
+    b++;
+    n--;
+    m--;
+    matches++;
+  }
+  while (m && a[n - 1] == b[m - 1]) {
+    n--;
+    m--;
+    matches++;
+  }
+  if (m) {
+    if (n > VUB_CODE_MAX_LCS_CELLS / m) {
+      return -1.0f;
+    }
+    int row[VUB_CODE_MAX_LCS_SIDE + 1];
+    memset(row, 0, ((size_t)m + 1) * sizeof(*row));
+    for (int i = 0; i < n; i++) {
+      int diag = 0;
+      for (int j = 1; j <= m; j++) {
+        int prev = row[j];
+        if (a[i] == b[j - 1]) {
+          row[j] = diag + 1;
+        } else if (row[j - 1] > prev) {
+          row[j] = row[j - 1];
+        }
+        diag = prev;
+      }
+    }
+    matches += row[m];
+  }
+  return (float)(2.0 * matches / total);
+}
+
+/* verification can close at most half the gap to 1.0; reuse this bound when
+ * pruning cosine-sorted candidate lists */
+static float source_score_bound(const cli_opts_t *opts, float cosine) {
+  return opts->no_verify ? cosine : (1.0f + cosine) * 0.5f;
+}
+
+/* keep fetching while the last candidate's upper bound can still trip CI */
+static int source_candidates(const corpus_t *c, const cli_opts_t *opts,
+                             const unit_rec_t *query, int k,
+                             vub_query_result_t **results, int *capacity) {
+  while (k > 0) {
+    if (k > *capacity) {
+      vub_query_result_t *larger = calloc((size_t)k, sizeof(*larger));
+      if (!larger) {
+        return -1;
+      }
+      free(*results);
+      *results = larger;
+      *capacity = k;
+    }
+    int found = query_unit_neighbors(c, query->norm_vec, NULL, k, *results);
+    if (opts->fail_on_score <= 0.0f || found < k || k >= c->unit_count ||
+        source_score_bound(opts, (*results)[found - 1].score) <
+            fmaxf(opts->min_score, opts->fail_on_score)) {
+      return found;
+    }
+    vub_query_results_free(*results, found);
+    k = k > c->unit_count / 2 ? c->unit_count : k * 2;
+  }
+  return 0;
+}
+
+/* combine token and statement LCS order checks; fall back to statements alone
+ * when tokens are unavailable so unordered cosine does not dominate */
+static float verify_source_pair(const corpus_t *c, const cli_opts_t *opts,
+                                const unit_rec_t *a, const unit_rec_t *b,
+                                float cosine) {
+  if (opts->no_verify || a->file_index < 0 || a->file_index >= c->file_count ||
+      b->file_index < 0 || b->file_index >= c->file_count) {
+    return cosine;
+  }
+  file_rec_t *fa = &c->files[a->file_index], *fb = &c->files[b->file_index];
+  load_ordered_tokens(c, fa);
+  load_ordered_tokens(c, fb);
+  float tokens =
+      ordered_similarity(a->tokens, a->token_count, b->tokens, b->token_count);
+  float stmts = -1.0f;
+  /* AST and lexer statement hashes live in different namespaces */
+  if (fa->parser_used == fb->parser_used && a->seq_count >= 3 &&
+      b->seq_count >= 3) {
+    stmts = ordered_similarity(a->seq_hashes, a->seq_count, b->seq_hashes,
+                               b->seq_count);
+  }
+  float score;
+  if (tokens >= 0.0f && stmts >= 0.0f) {
+    /* weight token order higher: one edit can change a whole statement hash */
+    score = (2.0f * tokens + stmts) / 3.0f;
+  } else if (tokens >= 0.0f) {
+    score = (2.0f * tokens + cosine) / 3.0f;
+  } else if (stmts >= 0.0f) {
+    score = stmts;
+  } else {
+    score = cosine;
+  }
+  return fminf(score, source_score_bound(opts, cosine));
+}
+
+static float source_pair_score(const corpus_t *c, const cli_opts_t *opts,
+                               const unit_rec_t *a, const unit_rec_t *b) {
+  float cosine =
+      vub_compute_dot_product(a->norm_vec, b->norm_vec, c->dimension);
+  return verify_source_pair(c, opts, a, b, cosine);
+}
+
+static int compare_neighbor_desc(const void *left, const void *right) {
+  const vub_query_result_t *a = left, *b = right;
+  if (a->score != b->score) {
+    return a->score < b->score ? 1 : -1;
+  }
+  return result_unit_index(a) - result_unit_index(b);
+}
+
 /* subcommand: similar */
 static int cmd_similar(const corpus_t *c, const cli_opts_t *opts,
                        const char *spec) {
@@ -2903,6 +3130,23 @@ static int cmd_similar(const corpus_t *c, const cli_opts_t *opts,
           ? opts->kind_filter
           : NULL;
   int found = query_unit_neighbors(c, qu->norm_vec, vub_tag, fetch_k, res);
+  if (!opts->no_verify && found > 0) {
+    for (int i = 0; i < found; i++) {
+      int ui = result_unit_index(&res[i]);
+      if (ui < 0 || ui >= c->unit_count) {
+        continue;
+      }
+      const unit_rec_t *u = &c->units[ui];
+      if (!unit_allowed(u, opts) || units_overlap(qu, u) ||
+          !kind_matches(u, opts->kind_filter) ||
+          unit_lines(u) < opts->min_lines ||
+          source_score_bound(opts, res[i].score) < opts->min_score) {
+        continue;
+      }
+      res[i].score = verify_source_pair(c, opts, qu, u, res[i].score);
+    }
+    qsort(res, (size_t)found, sizeof(*res), compare_neighbor_desc);
+  }
   if (opts->json_out) {
     printf("{\"query\":{\"file\":");
     json_print_escaped(qu->file);
@@ -3240,6 +3484,7 @@ static int collect_dupe_pairs(const corpus_t *c, const cli_opts_t *opts,
     *out_count = 0;
     return 0;
   }
+  int res_cap = k;
   vub_query_result_t *res = calloc((size_t)k, sizeof(*res));
   int cap = 128;
   dupe_pair_t *pairs = malloc((size_t)cap * sizeof(*pairs));
@@ -3256,13 +3501,18 @@ static int collect_dupe_pairs(const corpus_t *c, const cli_opts_t *opts,
         unit_active_lines(ua) < opts->min_lines) {
       continue;
     }
-    int found = query_unit_neighbors(c, ua->norm_vec, NULL, k, res);
+    int found = source_candidates(c, opts, ua, k, &res, &res_cap);
+    if (found < 0) {
+      free(res);
+      free(pairs);
+      return -1;
+    }
     for (j = 0; j < found; j++) {
+      if (source_score_bound(opts, res[j].score) < opts->min_score) {
+        break;
+      }
       int bi = result_unit_index(&res[j]);
       if (bi <= i || bi >= c->unit_count) {
-        continue;
-      }
-      if (res[j].score < opts->min_score) {
         continue;
       }
       const unit_rec_t *ub = &c->units[bi];
@@ -3280,6 +3530,10 @@ static int collect_dupe_pairs(const corpus_t *c, const cli_opts_t *opts,
       if (hi * 2 > lo * 3 + 6) {
         continue;
       }
+      float score = verify_source_pair(c, opts, ua, ub, res[j].score);
+      if (score < opts->min_score) {
+        continue;
+      }
       if (count == cap) {
         cap *= 2;
         dupe_pair_t *np = realloc(pairs, (size_t)cap * sizeof(*np));
@@ -3292,11 +3546,11 @@ static int collect_dupe_pairs(const corpus_t *c, const cli_opts_t *opts,
         pairs = np;
       }
       int same_file = (ua->file && ub->file && strcmp(ua->file, ub->file) == 0);
-      float savings_f = (float)lo * res[j].score;
+      float savings_f = (float)lo * score;
       pairs[count++] = (dupe_pair_t){
           .a = i,
           .b = bi,
-          .score = res[j].score,
+          .score = score,
           .est_savings = (int)roundf(savings_f),
           .rank_score = same_file ? (savings_f * 1.15f) : savings_f};
     }
@@ -3632,8 +3886,8 @@ static int compare_pair_score_desc(const void *left, const void *right) {
   return a->a != b->a ? (a->a - b->a) : (a->b - b->b);
 }
 
-static int cluster_can_add(const corpus_t *c, const cluster_t *cl, int cand,
-                           float min_score) {
+static int cluster_can_add(const corpus_t *c, const cli_opts_t *opts,
+                           const cluster_t *cl, int cand) {
   const unit_rec_t *uc = &c->units[cand];
   int lc = unit_active_lines(uc);
   int l0 = unit_active_lines(&c->units[cl->members[0]]);
@@ -3649,14 +3903,13 @@ static int cluster_can_add(const corpus_t *c, const cluster_t *cl, int cand,
     if (units_overlap(um, uc)) {
       return 0;
     }
-    float sim =
-        vub_compute_dot_product(um->norm_vec, uc->norm_vec, c->dimension);
-    if (sim < min_score * 0.90f) {
+    float sim = source_pair_score(c, opts, um, uc);
+    if (sim < opts->min_score * 0.90f) {
       return 0;
     }
     sim_sum += (double)sim;
   }
-  return (float)(sim_sum / (double)cl->count) >= min_score;
+  return (float)(sim_sum / (double)cl->count) >= opts->min_score;
 }
 
 static int cluster_push_member(cluster_t *cl, int *mcap, int ui) {
@@ -3734,12 +3987,12 @@ static int build_clusters(const corpus_t *c, const cli_opts_t *opts,
         assigned[b] = cid;
       }
     } else if (ca >= 0 && cb < 0) {
-      if (cluster_can_add(c, &clusters[ca], b, opts->min_score) &&
+      if (cluster_can_add(c, opts, &clusters[ca], b) &&
           cluster_push_member(&clusters[ca], &mcaps[ca], b) == 0) {
         assigned[b] = ca;
       }
     } else if (cb >= 0 && ca < 0) {
-      if (cluster_can_add(c, &clusters[cb], a, opts->min_score) &&
+      if (cluster_can_add(c, opts, &clusters[cb], a) &&
           cluster_push_member(&clusters[cb], &mcaps[cb], a) == 0) {
         assigned[a] = cb;
       }
@@ -3761,9 +4014,8 @@ static int build_clusters(const corpus_t *c, const cli_opts_t *opts,
     for (a = 0; a < m; a++) {
       lines[a] = unit_active_lines(&c->units[clusters[i].members[a]]);
       for (b = a + 1; b < m; b++) {
-        sim_sum += (double)vub_compute_dot_product(
-            c->units[clusters[i].members[a]].norm_vec,
-            c->units[clusters[i].members[b]].norm_vec, c->dimension);
+        sim_sum += source_pair_score(c, opts, &c->units[clusters[i].members[a]],
+                                     &c->units[clusters[i].members[b]]);
         sim_cnt++;
       }
     }
@@ -3998,8 +4250,7 @@ static int cmd_bloat(const corpus_t *c, const cli_opts_t *opts) {
           continue;
         }
         float sim =
-            vub_compute_dot_product(c->units[subs[j]].norm_vec,
-                                    c->units[subs[k]].norm_vec, c->dimension);
+            source_pair_score(c, opts, &c->units[subs[j]], &c->units[subs[k]]);
         if (sim >= 0.82f) {
           internal_clones++;
         }
@@ -4315,9 +4566,8 @@ static int emit_sketch_dossier(const corpus_t *c, const cli_opts_t *opts,
       if (i == j) {
         continue;
       }
-      double v = (double)vub_compute_dot_product(c->units[members[i]].norm_vec,
-                                                 c->units[members[j]].norm_vec,
-                                                 c->dimension);
+      double v = source_pair_score(c, opts, &c->units[members[i]],
+                                   &c->units[members[j]]);
       s += v;
       if (j > i) {
         total_sim += v;
@@ -5132,35 +5382,17 @@ static int cmd_diff_check(const corpus_t *c, const cli_opts_t *opts,
       continue;
     }
     const unit_rec_t *qu = &c->units[i];
-    int cur_k = base_k;
-    int found = 0;
-    while (cur_k > 0) {
-      if (cur_k > res_cap) {
-        vub_query_result_t *nr = calloc((size_t)cur_k, sizeof(*nr));
-        if (!nr) {
-          free(res);
-          free(hits);
-          free(touched);
-          return 1;
-        }
-        free(res);
-        res = nr;
-        res_cap = cur_k;
-      }
-      found = query_unit_neighbors(c, qu->norm_vec, NULL, cur_k, res);
-      /* expand search when CI gate is active so --top cannot hide failures */
-      if (opts->fail_on_score <= 0.0f || found < cur_k ||
-          cur_k >= c->unit_count ||
-          res[found - 1].score < opts->fail_on_score) {
-        break;
-      }
-      vub_query_results_free(res, found);
-      cur_k *= 2;
-      if (cur_k > c->unit_count) {
-        cur_k = c->unit_count;
-      }
+    int found = source_candidates(c, opts, qu, base_k, &res, &res_cap);
+    if (found < 0) {
+      free(res);
+      free(hits);
+      free(touched);
+      return 1;
     }
     for (j = 0; j < found; j++) {
+      if (source_score_bound(opts, res[j].score) < opts->min_score) {
+        break;
+      }
       int bi = result_unit_index(&res[j]);
       if (bi < 0 || bi >= c->unit_count || units_overlap(qu, &c->units[bi])) {
         continue;
@@ -5178,13 +5410,17 @@ static int cmd_diff_check(const corpus_t *c, const cli_opts_t *opts,
         continue;
       }
       /* dampen trivial low-diversity assignment/wrapper stubs */
-      float eff_score = res[j].score;
       int min_uf = qu->unique_features < ub->unique_features
                        ? qu->unique_features
                        : ub->unique_features;
-      if (uf_floor >= 2 && min_uf < uf_floor) {
-        eff_score *= (float)min_uf / (float)uf_floor;
+      float dampen = (uf_floor >= 2 && min_uf < uf_floor)
+                         ? ((float)min_uf / (float)uf_floor)
+                         : 1.0f;
+      if (source_score_bound(opts, res[j].score) * dampen < opts->min_score) {
+        continue;
       }
+      float eff_score =
+          verify_source_pair(c, opts, qu, ub, res[j].score) * dampen;
       if (eff_score < opts->min_score) {
         continue;
       }
@@ -6646,6 +6882,8 @@ static void print_usage(void) {
       "  --index <path>                     cache file (default: "
       ".vub-code.idx)\n"
       "  --no-cache                         do not read or write cache\n"
+      "  --no-verify                        use vector scores alone for source "
+      "pairs\n"
       "  --no-tests                         exclude test files and test units\n"
       "  --explain-fallback                 print why C/C++ files fell back to "
       "lexer\n"
@@ -6736,6 +6974,8 @@ int main(int argc, char **argv) {
       opts.sarif_out = 1;
     } else if (strcmp(argv[i], "--no-cache") == 0) {
       opts.no_cache = 1;
+    } else if (strcmp(argv[i], "--no-verify") == 0) {
+      opts.no_verify = 1;
     } else if (strcmp(argv[i], "--no-tests") == 0) {
       opts.no_tests = 1;
     } else if (strcmp(argv[i], "--explain-fallback") == 0) {
