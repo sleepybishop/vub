@@ -12,7 +12,7 @@ BUILD_CFLAGS = $(CFLAGS) $(TS_CFLAGS)
 BUILD_LDFLAGS = $(LDFLAGS) $(TS_LDFLAGS)
 
 LIBVUB = src/libvub.a
-TOOLS = tools/vub_code
+TOOLS = tools/vub_code tools/vub_log
 ENGINE_OBJS = \
     src/vub_math.o \
     src/vub_engine.o \
