@@ -1,57 +1,77 @@
 # VUB
 
-a hub for vectors
+A hub for vectors — VUB is a small, embeddable C99 vector search library built
+to link straight into your app as a static archive (`src/libvub.a`), with no
+dependencies beyond `libm` and POSIX threads.
 
-Build the static C library and run the tests with `make check`. The build needs
-a C99 compiler, POSIX threads, and Perl; the code-parser tests also need `clang`
-and `objdump` on `PATH`. Link `src/libvub.a` with `-lm -lpthread` and include
-`src/vub_engine.h`. Database contexts (`vub_ctx_t`) are opaque; rebuild callers
-when updating the library, as entry and segment structures are public and their
-layouts are not a stable binary ABI.
+## What it does
 
-Concurrent queries are lock-free and may share a context across threads. Callers
-must exclude all readers and other writers while inserting, appending, deleting,
-loading, compacting, beginning/ending bulk loading, or destroying that context.
-Independent contexts can initialize concurrently. Query results own their IDs
-and metadata; release them with `vub_query_result_free` or
-`vub_query_results_free`. Entries returned by `vub_find` are borrowed and must
-not be modified or freed by the caller.
+- **Segmented documents**: Store one or more vector segments per document, each
+  with optional field tags, relevance boosts, and location spans (timestamps,
+  byte offsets, or line/column ranges), alongside arbitrary binary metadata.
+- **Multiple search modes**: Pick between exact search (`vub_query_exact`),
+  HNSW approximate nearest neighbors (`vub_query_hnsw`), symmetric SQ8
+  quantization (`vub_query_sq8`), recency-first search (`vub_query_recent`),
+  time-range queries (`vub_query_range`), or sparse time-series sequence
+  matching (`vub_match_sequence`).
+- **Metrics**: Cosine similarity, Euclidean distance, and dot product.
+- **Persistence & bulk loads**: Save and reload databases from a single file
+  (`vub_save` / `vub_load`), or wrap large imports in `vub_begin_bulk_load` /
+  `vub_end_bulk_load` to index in one pass while readers keep seeing the prior
+  snapshot.
 
-Recent queries visit documents in reverse insertion order and each document's
-segments in reverse append order, breaking score ties in that same order.
-Replacement and append preserve a document's position; deleting and reinserting
-it makes it newest. This ordering survives deletion, compaction, bulk loading,
-and save/load.
+## Quick start
 
-Bulk loading preserves the published view present at `vub_begin_bulk_load`.
-Queries, lookup, count, and save keep observing that view until
-`vub_end_bulk_load` succeeds, including when the batch replaces or deletes
-existing documents. A failed end leaves the batch open for retry; load is
-rejected while a batch is open. Failed mutations, sequence updates, and loads
-roll back cleanly and preserve live state. Opportunistic HNSW compaction is
-best-effort: if memory is exhausted during background compaction, the committed
-entry remains searchable in the exact delta until `vub_compact_index` succeeds.
+Include `src/vub_engine.h` and link `src/libvub.a` with `-lm -lpthread`:
 
-HNSW maintains a contiguous graph vector layout, heuristic neighbor diversity
-for both forward and reverse links, a permanent layer-zero connectivity chain,
-and exact rescoring of candidate segments. It falls back to exact search when
-deleted or filtered candidates leave fewer than the requested number of results;
-use `vub_query_exact` for guaranteed exhaustive ranking.
+```c
+#include "vub_engine.h"
+#include <stdio.h>
 
-SQ8 uses symmetric signed `int8_t` quantization with a per-segment `absmax / 127`
-scale and cached dequantized norm, preserving orthogonality and arbitrary vector
-magnitudes without `[-1, 1]` clipping. Exact cosine, dot-product, and Euclidean
-kernels fall back to `double` intermediates when `float` overflows, and cosine,
-Euclidean, and SQ8 Euclidean kernels also fall back when `float` underflows.
-Positive segment boosts (`boost > 1`) improve ranking across all metrics and
-negative scores; negative boosts are rejected.
+int main(void) {
+  vub_config_t cfg = {
+      .dimension = 3,
+      .max_entries = 1024,
+      .metric = VUB_METRIC_COSINE,
+  };
+  vub_ctx_t *db = vub_init(&cfg);
 
-Arena allocations are 16-byte aligned and rewound on failed writes, while
-committed arena storage is retained until load or destroy. Index compaction
-rebuilds indexes without reclaiming replaced or deleted entry storage, and
-repeated appends retain previous segment arrays.
+  float vec[3] = {1.0f, 0.0f, 0.0f};
+  vub_segment_t seg = {.vector = vec, .boost = 1.0f, .tag = "title"};
+  vub_insert_segments(db, "doc-1", &seg, 1, NULL, 0);
 
-CI runs the full suite with AddressSanitizer/UndefinedBehaviorSanitizer and a
-focused ThreadSanitizer suite for concurrent reads and initialization. Regression
-tests cover allocation/I/O fault injection, concurrent saves, graph
-connectivity, bulk visibility, parser boundaries, and incremental builds.
+  vub_query_result_t hits[5] = {0};
+  int n = vub_query(db, vec, NULL, 5, hits);
+  for (int i = 0; i < n; i++) {
+    printf("%s (score: %.3f)\n", hits[i].id, hits[i].score);
+  }
+
+  vub_query_results_free(hits, n);
+  vub_destroy(db);
+  return 0;
+}
+```
+
+## Building & testing
+
+You will need a C99 compiler, POSIX threads, and Perl (`prove`) to run the test
+suite; the code-parser tests also look for `clang` and `objdump` on `PATH`.
+
+```sh
+make        # build src/libvub.a, tests, and benchmarks
+make check  # run the test suite
+```
+
+Benchmarks are available via `make bench-100k` and `make bench-1m`.
+
+## Good to know
+
+- **Concurrency**: Readers can share a `vub_ctx_t` concurrently without locking.
+  Writes (insert, append, delete, load, compact, bulk load, destroy) need
+  exclusive access to that context.
+- **Memory ownership**: Query results own their `id` and `metadata` buffers —
+  release them with `vub_query_result_free` or `vub_query_results_free`.
+  Entries returned by `vub_find` are borrowed and read-only.
+- **API & ABI**: See `src/vub_engine.h` for the full API. Because entry and
+  segment structs are public, rebuild callers when upgrading the library.
+
