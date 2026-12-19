@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int tests, failures;
@@ -649,13 +650,119 @@ static int stale_delete_and_delta_churn(void) {
   return okay;
 }
 
+typedef struct {
+  const char *path;
+  const uint8_t *snapshot;
+  size_t snapshot_size;
+  int stop;
+} trunc_worker_t;
+
+static void *trunc_worker_fn(void *arg) {
+  trunc_worker_t *w = (trunc_worker_t *)arg;
+  while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
+    int fd = open(w->path, O_WRONLY);
+    if (fd >= 0) {
+      (void)ftruncate(fd, 0);
+      (void)ftruncate(fd, 16);
+      size_t off = 0;
+      while (off < w->snapshot_size) {
+        ssize_t n = write(fd, w->snapshot + off, w->snapshot_size - off);
+        if (n <= 0) {
+          break;
+        }
+        off += (size_t)n;
+      }
+      close(fd);
+    }
+  }
+  return NULL;
+}
+
+static int fifo_and_truncation_load(const char *dir, const char *path) {
+  vub_config_t cfg = {
+      .dimension = 64, .max_entries = 256, .metric = VUB_METRIC_EUCLIDEAN};
+  vub_ctx_t *src = vub_init(&cfg), *dst = vub_init(&cfg);
+  if (!src || !dst) {
+    vub_destroy(src);
+    vub_destroy(dst);
+    return 0;
+  }
+  float vec[64] = {0};
+  int okay = 1;
+  for (int i = 0; i < 128 && okay; i++) {
+    char id[32];
+    snprintf(id, sizeof(id), "bulk_%d", i);
+    vec[0] = (float)i;
+    vub_segment_t seg = {.vector = vec, .boost = 1.0f};
+    okay &= vub_insert_segments(src, id, &seg, 1, NULL, 0) == 0;
+  }
+  vec[0] = 42.0f;
+  vub_segment_t live_seg = {.vector = vec, .boost = 1.0f};
+  okay &= vub_insert_segments(dst, "live", &live_seg, 1, NULL, 0) == 0;
+  okay &= vub_save(src, path) == 0;
+
+  /* reject a writerless FIFO immediately without blocking */
+  char fifo_path[256];
+  snprintf(fifo_path, sizeof(fifo_path), "%s/load.fifo", dir);
+  unlink(fifo_path);
+  okay &= mkfifo(fifo_path, 0600) == 0;
+  if (okay) {
+    okay &= vub_load(dst, fifo_path) == -2 && vub_count(dst) == 1 &&
+            vub_find(dst, "live") != NULL;
+    unlink(fifo_path);
+  }
+
+  /* concurrent in-place truncation must fail cleanly instead of SIGBUS */
+  struct stat st;
+  uint8_t *snapshot = NULL;
+  if (okay && stat(path, &st) == 0 && st.st_size > 0) {
+    snapshot = malloc((size_t)st.st_size);
+    FILE *f = fopen(path, "rb");
+    if (!snapshot || !f ||
+        fread(snapshot, 1, (size_t)st.st_size, f) != (size_t)st.st_size) {
+      okay = 0;
+    }
+    if (f) {
+      fclose(f);
+    }
+  } else {
+    okay = 0;
+  }
+  if (okay) {
+    trunc_worker_t worker = {.path = path,
+                             .snapshot = snapshot,
+                             .snapshot_size = (size_t)st.st_size,
+                             .stop = 0};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, trunc_worker_fn, &worker) != 0) {
+      okay = 0;
+    } else {
+      for (int iter = 0; iter < 40 && okay; iter++) {
+        int rc = vub_load(dst, path);
+        if (rc == 0) {
+          okay &= vub_count(dst) == 128 && vub_find(dst, "bulk_0") != NULL;
+        } else {
+          okay &= (rc == -2 || rc == -4) &&
+                  (vub_count(dst) == 1 || vub_count(dst) == 128);
+        }
+      }
+      __atomic_store_n(&worker.stop, 1, __ATOMIC_RELEASE);
+      pthread_join(thread, NULL);
+    }
+  }
+  free(snapshot);
+  vub_destroy(dst);
+  vub_destroy(src);
+  return okay;
+}
+
 int main(void) {
   char directory[] = "/tmp/vub-regressions-XXXXXX";
   if (!mkdtemp(directory))
     return 1;
   char path[256];
   snprintf(path, sizeof(path), "%s/state.bin", directory);
-  printf("1..13\n");
+  printf("1..14\n");
   check(delta_reuse(),
         "delta queue stays unique and bounded through slot reuse");
   check(colliding_ids(), "ID collisions remain findable after moving entries");
@@ -682,6 +789,8 @@ int main(void) {
         "tag padding is zeroed on store/save and load rejects directories");
   check(stale_delete_and_delta_churn(),
         "tail deletions compact stale graphs and release empty HNSW indexes");
+  check(fifo_and_truncation_load(directory, path),
+        "load rejects FIFOs without blocking and survives in-place truncation");
   unlink(path);
   rmdir(directory);
   return failures != 0;

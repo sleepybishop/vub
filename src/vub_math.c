@@ -831,7 +831,8 @@ float vub_compute_sq8_dot_product(const float *a, const int8_t *q, int dim,
     return 0.0f;
   ensure_math_dispatch();
   float raw_dot = fn_compute_sq8_raw_dot(a, q, dim);
-  if (isfinite(raw_dot)) {
+  if (isfinite(raw_dot) &&
+      fabs((double)raw_dot) >= (double)FLT_MIN * (dim > 0 ? dim : 1) * 8.0) {
     return clamp_finite_float((double)raw_dot * scale);
   }
   double wide_raw = 0.0;

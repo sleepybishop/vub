@@ -117,7 +117,7 @@ static int raw_string_boundaries(const char *path) {
 }
 
 int main(void) {
-  printf("1..26\n");
+  printf("1..28\n");
   char directory[] = "/tmp/vub-support-XXXXXX";
   if (!mkdtemp(directory)) {
     fprintf(stderr, "cannot create support test directory\n");
@@ -370,6 +370,69 @@ int main(void) {
             segments[1].start_line == 4 && segments[2].start_line == 5,
         "AST parser emits C++ constructors, methods, and destructors");
   free_segments(segments, count);
+
+  /* verify AST parser emits each C++ template definition once */
+  const char *ast_templates =
+      "template <typename T>\n"
+      "T add(T a, T b) { return a + b; }\n"
+      "template <>\n"
+      "char add<char>(char a, char b) { return a; }\n"
+      "template <typename T>\n"
+      "struct Box {\n"
+      "  T v;\n"
+      "  Box(T x) : v(x) {}\n"
+      "  T get() const { return v; }\n"
+      "  T out() const;\n"
+      "};\n"
+      "template <typename T>\n"
+      "T Box<T>::out() const { return v; }\n"
+      "template struct Box<int>;\n"
+      "template <>\n"
+      "struct Box<char> {\n"
+      "  int char_get() const { return 3; }\n"
+      "};\n"
+      "int use() {\n"
+      "  Box<int> bi(1);\n"
+      "  Box<double> bd(2.0);\n"
+      "  Box<char> bc;\n"
+      "  return add(1, 2) + (int)add(1.0, 2.0) + add('a', 'b') +\n"
+      "         bi.get() + bi.out() + (int)bd.get() + (int)bd.out() +\n"
+      "         bc.char_get();\n"
+      "}\n";
+  okay = write_text(cpp_path, ast_templates);
+  vex_segment_t tpl_segments[24];
+  count = vex_parse_code_ast(cpp_path, 128, tpl_segments, 24);
+  check(
+      okay && count == 7 && tpl_segments[0].start_line == 2 &&
+          tpl_segments[1].start_line == 3 && tpl_segments[2].start_line == 8 &&
+          tpl_segments[3].start_line == 9 && tpl_segments[4].start_line == 12 &&
+          tpl_segments[5].start_line == 17 && tpl_segments[6].start_line == 19,
+      "AST parser counts each C++ template source definition once");
+  free_segments(tpl_segments, count);
+
+  /* verify AST parser keeps both range endpoints in the main file */
+  char prefix_inc[256], end_inc[256];
+  snprintf(prefix_inc, sizeof(prefix_inc), "%s/prefix.inc", directory);
+  snprintf(end_inc, sizeof(end_inc), "%s/end.inc", directory);
+  const char *ast_split = "int split_end(void) {\n"
+                          "#include \"end.inc\"\n"
+                          "#include \"prefix.inc\"\n"
+                          "split_begin(void) {\n"
+                          "  return 2;\n"
+                          "}\n";
+  okay = write_text(prefix_inc, "static inline int\n") &&
+         write_text(end_inc, "  return 1;\n}\n") &&
+         write_text(code_path, ast_split);
+  count = vex_parse_code_ast(code_path, 128, segments, 8);
+  check(okay && count == 2 && segments[0].start_line == 1 &&
+            segments[0].end_line == 1 &&
+            segments[0].start_offset < segments[0].end_offset &&
+            segments[1].start_line == 4 && segments[1].end_line == 6 &&
+            segments[1].start_offset < segments[1].end_offset,
+        "AST parser resolves both range endpoints inside the main file");
+  free_segments(segments, count);
+  unlink(prefix_inc);
+  unlink(end_inc);
 
   unlink(text_path);
   unlink(code_path);

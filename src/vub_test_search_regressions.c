@@ -278,6 +278,44 @@ static int dot_product_mips_case(void) {
   return okay;
 }
 
+static int dot_product_diversity_case(void) {
+  vub_config_t config = {.dimension = 2,
+                         .max_entries = 64,
+                         .metric = VUB_METRIC_DOT_PRODUCT,
+                         .hnsw_m = 4,
+                         .hnsw_ef_construction = 24,
+                         .hnsw_ef_search = 8};
+  vub_ctx_t *ctx = vub_init(&config);
+  if (!ctx) {
+    return 0;
+  }
+  int okay = vub_begin_bulk_load(ctx) == 0;
+  float target[2] = {5.0f, 100.0f};
+  okay &= insert(ctx, "target", target, NULL, 0);
+  int i;
+  for (i = 0; i < 16; i++) {
+    char id[32];
+    float hub[2] = {100.0f + 0.01f * (float)i, 0.01f * (float)i};
+    snprintf(id, sizeof(id), "hub_%d", i);
+    okay &= insert(ctx, id, hub, NULL, 0);
+  }
+  for (i = 0; i < 16; i++) {
+    char id[32];
+    float anchor[2] = {1.0f + 0.05f * (float)i, 0.0f};
+    snprintf(id, sizeof(id), "anchor_%d", i);
+    okay &= insert(ctx, id, anchor, NULL, 0);
+  }
+  okay &= vub_end_bulk_load(ctx) == 0;
+  float query[2] = {0.0f, 1.0f};
+  vub_query_result_t res = {0};
+  int count = vub_query_hnsw_ef(ctx, query, NULL, 1, 4, &res);
+  okay &= count == 1 && res.id && strcmp(res.id, "target") == 0 &&
+          fabsf(res.score - 100.0f) < 1e-4f;
+  vub_query_results_free(&res, count);
+  vub_destroy(ctx);
+  return okay;
+}
+
 static int high_ef_filtered_case(void) {
   vub_config_t config = {.dimension = 2,
                          .max_entries = 1200,
@@ -308,7 +346,7 @@ static int high_ef_filtered_case(void) {
 }
 
 int main(void) {
-  printf("1..18\n");
+  printf("1..19\n");
   const char *names[] = {"cosine", "Euclidean", "dot-product"};
   int metric;
   char description[160];
@@ -345,6 +383,8 @@ int main(void) {
   }
   check(dot_product_mips_case(),
         "dot-product HNSW selection preserves high-norm orthogonal targets");
+  check(dot_product_diversity_case(),
+        "dot-product HNSW selection preserves diversity past clustered hubs");
   check(high_ef_filtered_case(),
         "filtered HNSW search handles ef_search above 1024 without regression");
   return failures != 0;

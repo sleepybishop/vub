@@ -436,8 +436,32 @@ static int direct_math_edge_guards(void) {
   return okay;
 }
 
+static int sq8_dot_cancellation_fallback(void) {
+  float a[33] = {0};
+  int8_t q[33] = {0};
+  /* float32 accumulation cancels 1e10 + 1 - 1e10 to 0 while double keeps 1 */
+  a[0] = 1e10f;
+  a[1] = 1.0f;
+  a[32] = -1e10f;
+  q[0] = 1;
+  q[1] = 1;
+  q[32] = 1;
+  float cancelled = vub_compute_sq8_dot_product(a, q, 33, 1.0);
+  int okay = isfinite(cancelled) && fabsf(cancelled - 1.0f) < 1e-5f;
+
+  float sub[33] = {0};
+  int8_t qsub[33] = {0};
+  sub[0] = nextafterf(0.0f, 1.0f);
+  qsub[0] = 1;
+  double scale = 1e38;
+  float expected = (float)((double)sub[0] * scale);
+  float got = vub_compute_sq8_dot_product(sub, qsub, 33, scale);
+  okay &= isfinite(got) && fabsf(got - expected) <= fabsf(expected) * 1e-5f;
+  return okay;
+}
+
 int main(void) {
-  printf("1..21\n");
+  printf("1..22\n");
   check(concurrent_initialization(),
         "independent contexts initialize concurrently");
   check(math_dimensions(0.25f),
@@ -481,6 +505,8 @@ int main(void) {
   check(direct_math_edge_guards(),
         "direct math kernels guard non-finite inputs, orthogonal SQ8, and "
         "identical L2");
+  check(sq8_dot_cancellation_fallback(),
+        "SQ8 dot product falls back to double on cancellation and subnormals");
   vub_destroy(ctx);
   return failures ? 1 : 0;
 }
