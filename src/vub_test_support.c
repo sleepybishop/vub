@@ -117,7 +117,7 @@ static int raw_string_boundaries(const char *path) {
 }
 
 int main(void) {
-  printf("1..28\n");
+  printf("1..29\n");
   char directory[] = "/tmp/vub-support-XXXXXX";
   if (!mkdtemp(directory)) {
     fprintf(stderr, "cannot create support test directory\n");
@@ -448,6 +448,31 @@ int main(void) {
   free_segments(segments, count);
   unlink(prefix_inc);
   unlink(end_inc);
+
+  /* verify macro overloads, nested macros, and multi-line macro invocations */
+  const char *ast_macros =
+      "#define GEN_ONE(T) int ov(T x) { return (int)x; }\n"
+      "#define GEN_TWO GEN_ONE(int) GEN_ONE(double)\n"
+      "GEN_TWO\n"
+      "#define WRAP2(x) x\n"
+      "#define DEFINE_IT WRAP2(int nested_fn(void) { return 1; })\n"
+      "DEFINE_IT\n"
+      "#define DEF_FN(name, val) int name(void) { return val; }\n"
+      "DEF_FN(\n"
+      "  macro_fn,\n"
+      "  42\n"
+      ")\n";
+  okay = write_text(cpp_path, ast_macros);
+  count = vex_parse_code_ast(cpp_path, 128, segments, 8);
+  check(okay && count == 4 && segments[0].start_line == 3 &&
+            segments[0].end_line == 3 && segments[1].start_line == 3 &&
+            segments[1].end_line == 3 && segments[2].start_line == 6 &&
+            segments[2].end_line == 6 && segments[3].start_line == 8 &&
+            segments[3].end_line == 11 &&
+            segments[3].start_offset < segments[3].end_offset,
+        "AST parser preserves macro overloads, nested macro lines, and full "
+        "macro invocations");
+  free_segments(segments, count);
 
   unlink(text_path);
   unlink(code_path);
