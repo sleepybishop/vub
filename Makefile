@@ -33,8 +33,10 @@ all: $(TARGETS)
 $(LIBVUB): $(ENGINE_OBJS)
 	$(AR) rcs $@ $^
 
-deps/vex/libvex.a: deps/vex/vex.c deps/vex/vex.h deps/vex/Makefile
+deps/vex/libvex.a: FORCE
 	$(MAKE) -C deps/vex CC="$(CC)" AR="$(AR)" CFLAGS="$(CFLAGS)"
+
+FORCE:
 
 src/vub_bench_matrix: src/vub_bench_matrix.o $(LIBVUB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
@@ -85,6 +87,6 @@ bench-100k: src/vub_bench_matrix
 bench-1m: src/vub_bench_matrix
 	./src/vub_bench_matrix --entries 1000000 --operations 50 --writes 1 --threads 4 --segments 1 --dimension 128 --hnsw-delta-limit 1048576 --scale-search
 
-.PHONY: all clean check indent bench-100k bench-1m
+.PHONY: FORCE all clean check indent bench-100k bench-1m
 
 -include $(wildcard src/*.d)
