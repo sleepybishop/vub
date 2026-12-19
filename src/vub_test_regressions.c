@@ -646,6 +646,22 @@ static int stale_delete_and_delta_churn(void) {
   }
   okay &= vub_count(c) == 0 && vub_pending_hnsw_nodes(c) == 0 &&
           query(c, 1, NULL, 0.0f);
+
+  /* deleting all vectors while a sequence survives releases the stale graph */
+  vub_seq_event_t ev = {.feature_hash = 41, .timestamp = 1.0f};
+  okay &= vub_insert_sequence(c, "seq_keep", &ev, 1) == 0 &&
+          insert(c, "v_0", 1.0f) == 0 && insert(c, "v_1", 2.0f) == 0 &&
+          vub_compact_index(c) == 0 && vub_delete(c, "v_0") == 0 &&
+          vub_delete(c, "v_1") == 0 && vub_count(c) == 1 &&
+          vub_pending_hnsw_nodes(c) == 0 && query(c, 1, NULL, 0.0f) &&
+          match(c, 41, "seq_keep");
+  /* overwriting the last vector with a sequence also releases the stale graph
+   */
+  vub_seq_event_t ev2 = {.feature_hash = 42, .timestamp = 2.0f};
+  okay &= insert(c, "v_2", 3.0f) == 0 && vub_compact_index(c) == 0 &&
+          vub_insert_sequence(c, "v_2", &ev2, 1) == 1 && vub_count(c) == 2 &&
+          vub_pending_hnsw_nodes(c) == 0 && query(c, 1, NULL, 0.0f) &&
+          match(c, 41, "seq_keep") && match(c, 42, "v_2");
   vub_destroy(c);
   return okay;
 }

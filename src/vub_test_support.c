@@ -373,6 +373,8 @@ int main(void) {
 
   /* verify AST parser emits each C++ template definition once */
   const char *ast_templates =
+      "#define DEFINE_PAIR int pair_a() { return 1; } int pair_b() { return "
+      "2; }\n"
       "template <typename T>\n"
       "T add(T a, T b) { return a + b; }\n"
       "template <>\n"
@@ -390,6 +392,7 @@ int main(void) {
       "template <>\n"
       "struct Box<char> {\n"
       "  int char_get() const { return 3; }\n"
+      "  DEFINE_PAIR\n"
       "};\n"
       "int use() {\n"
       "  Box<int> bi(1);\n"
@@ -397,39 +400,51 @@ int main(void) {
       "  Box<char> bc;\n"
       "  return add(1, 2) + (int)add(1.0, 2.0) + add('a', 'b') +\n"
       "         bi.get() + bi.out() + (int)bd.get() + (int)bd.out() +\n"
-      "         bc.char_get();\n"
+      "         bc.char_get() + bc.pair_a() + bc.pair_b();\n"
       "}\n";
   okay = write_text(cpp_path, ast_templates);
   vex_segment_t tpl_segments[24];
   count = vex_parse_code_ast(cpp_path, 128, tpl_segments, 24);
   check(
-      okay && count == 7 && tpl_segments[0].start_line == 2 &&
-          tpl_segments[1].start_line == 3 && tpl_segments[2].start_line == 8 &&
-          tpl_segments[3].start_line == 9 && tpl_segments[4].start_line == 12 &&
-          tpl_segments[5].start_line == 17 && tpl_segments[6].start_line == 19,
+      okay && count == 9 && tpl_segments[0].start_line == 3 &&
+          tpl_segments[1].start_line == 4 && tpl_segments[2].start_line == 9 &&
+          tpl_segments[3].start_line == 10 &&
+          tpl_segments[4].start_line == 13 &&
+          tpl_segments[5].start_line == 18 &&
+          tpl_segments[6].start_line == 19 &&
+          tpl_segments[7].start_line == 19 && tpl_segments[8].start_line == 21,
       "AST parser counts each C++ template source definition once");
   free_segments(tpl_segments, count);
 
-  /* verify AST parser keeps both range endpoints in the main file */
+  /* verify AST parser preserves full main-file source ranges */
   char prefix_inc[256], end_inc[256];
   snprintf(prefix_inc, sizeof(prefix_inc), "%s/prefix.inc", directory);
   snprintf(end_inc, sizeof(end_inc), "%s/end.inc", directory);
   const char *ast_split = "int split_end(void) {\n"
+                          "  int x = 1;\n"
+                          "  int y = 2;\n"
                           "#include \"end.inc\"\n"
                           "#include \"prefix.inc\"\n"
                           "split_begin(void) {\n"
                           "  return 2;\n"
-                          "}\n";
+                          "}\n"
+                          "#define WRAP(x) x\n"
+                          "WRAP(int wrapped_fn(void) {\n"
+                          "  return 3;\n"
+                          "})\n";
   okay = write_text(prefix_inc, "static inline int\n") &&
-         write_text(end_inc, "  return 1;\n}\n") &&
+         write_text(end_inc, "  return x + y;\n}\n") &&
          write_text(code_path, ast_split);
   count = vex_parse_code_ast(code_path, 128, segments, 8);
-  check(okay && count == 2 && segments[0].start_line == 1 &&
-            segments[0].end_line == 1 &&
+  check(okay && count == 3 && segments[0].start_line == 1 &&
+            segments[0].end_line == 3 &&
             segments[0].start_offset < segments[0].end_offset &&
-            segments[1].start_line == 4 && segments[1].end_line == 6 &&
-            segments[1].start_offset < segments[1].end_offset,
-        "AST parser resolves both range endpoints inside the main file");
+            segments[1].start_line == 6 && segments[1].end_line == 8 &&
+            segments[1].start_offset < segments[1].end_offset &&
+            segments[2].start_line == 10 && segments[2].end_line == 12 &&
+            segments[2].start_offset < segments[2].end_offset,
+        "AST parser resolves full main-file source ranges across includes and "
+        "macro arguments");
   free_segments(segments, count);
   unlink(prefix_inc);
   unlink(end_inc);

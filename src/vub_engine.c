@@ -469,6 +469,13 @@ static void vub_delta_add_slot(vub_ctx_t *ctx, int slot) {
 }
 
 static void vub_maybe_compact_hnsw(vub_ctx_t *ctx) {
+  if (ctx->hnsw_index && ctx->hnsw_delta_nodes == 0 &&
+      ctx->hnsw_stale_nodes >= ctx->hnsw_index->node_count) {
+    vub_hnsw_index_free(ctx->hnsw_index);
+    ctx->hnsw_index = NULL;
+    vub_reset_hnsw_delta(ctx);
+    return;
+  }
   int active_graph_nodes = ctx->hnsw_index ? ctx->hnsw_index->node_count : 0;
   int threshold = ctx->hnsw_delta_limit;
   if (active_graph_nodes / 4 > threshold) {
@@ -1316,9 +1323,12 @@ save_failed:
   return -2;
 }
 
+#define VUB_LOAD_BUF_SIZE 16384
+
 typedef struct {
   int fd;
-  uint8_t buf[16384];
+  uint8_t *buf;
+  size_t cap;
   size_t pos;
   size_t len;
   size_t remaining;
@@ -1336,7 +1346,7 @@ static int vub_read_bytes(vub_file_reader_t *reader, void *out, size_t size) {
     if (avail == 0) {
       ssize_t n;
       do {
-        n = read(reader->fd, reader->buf, sizeof(reader->buf));
+        n = read(reader->fd, reader->buf, reader->cap);
       } while (n < 0 && errno == EINTR);
       if (n < 0) {
         reader->io_error = 1;
@@ -1402,8 +1412,16 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
   }
 
+  uint8_t *io_buf = malloc(VUB_LOAD_BUF_SIZE);
+  if (!io_buf) {
+    close(fd);
+    return -5;
+  }
+
   vub_file_reader_t reader;
   reader.fd = fd;
+  reader.buf = io_buf;
+  reader.cap = VUB_LOAD_BUF_SIZE;
   reader.pos = 0;
   reader.len = 0;
   reader.remaining = (size_t)st.st_size;
@@ -1419,6 +1437,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
       dim32 != ctx->dimension || metric32 < VUB_METRIC_COSINE ||
       metric32 > VUB_METRIC_DOT_PRODUCT || count32 < 0 ||
       count32 > ctx->max_entries) {
+    free(io_buf);
     close(fd);
     return reader.io_error ? -3 : -4;
   }
@@ -1432,6 +1451,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   size_t min_entry_bytes = 4 * sizeof(int32_t) + 1;
   if ((size_t)dim > (SIZE_MAX - fixed_seg_bytes) / sizeof(float) ||
       (size_t)count > reader.remaining / min_entry_bytes) {
+    free(io_buf);
     close(fd);
     return -4;
   }
@@ -1447,6 +1467,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     vub_arena_destroy(new_arena);
     free(new_entries);
     free(new_id_table);
+    free(io_buf);
     close(fd);
     return -5;
   }
@@ -1630,6 +1651,8 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   }
   close(fd);
   fd = -1;
+  free(io_buf);
+  io_buf = NULL;
 
   vub_ctx_t staged = *ctx;
   staged.entries = new_entries;
@@ -1665,6 +1688,7 @@ load_failed:
   vub_arena_destroy(new_arena);
   free(new_entries);
   free(new_id_table);
+  free(io_buf);
   if (fd >= 0) {
     close(fd);
   }
