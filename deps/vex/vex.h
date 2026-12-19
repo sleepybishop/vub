@@ -78,6 +78,18 @@ int vex_extract_ast_units(const char *filepath, const char *const *extra_flags,
                           int min_block_nodes, vex_code_unit_t *units,
                           int max_units);
 
+/* return 1 if compiled with HAVE_TREE_SITTER, else 0 */
+int vex_has_tree_sitter(void);
+
+/* return 1 if a tree-sitter grammar .so/.dylib is loadable for filepath */
+int vex_treesitter_available(const char *filepath);
+
+/* extract structural AST units using a dynamically loaded tree-sitter grammar;
+ * returns >=0 units on success, -1 if unavailable, -2 on allocation error */
+int vex_extract_treesitter_units(const char *filepath, int dimension,
+                                 int min_block_nodes, vex_code_unit_t *units,
+                                 int max_units);
+
 /* fast language-agnostic normalized token n-gram and block extractor */
 int vex_extract_lexer_units(const char *filepath, int dimension,
                             int min_block_tokens, vex_code_unit_t *units,

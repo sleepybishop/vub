@@ -12,6 +12,8 @@ use Test::More;
 my $directory = tempdir(CLEANUP => 1);
 make_path("$directory/src", "$directory/deps/vex");
 copy("$FindBin::Bin/../Makefile", "$directory/Makefile") or die "copy Makefile: $!";
+copy("$FindBin::Bin/../tree-sitter.mk", "$directory/tree-sitter.mk")
+    or die "copy tree-sitter.mk: $!";
 copy("$FindBin::Bin/../deps/vex/Makefile", "$directory/deps/vex/Makefile")
     or die "copy VEX Makefile: $!";
 sub write_fixture {

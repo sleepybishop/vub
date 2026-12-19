@@ -5,6 +5,12 @@ AR = ar
 CFLAGS = -Wall -Wextra -std=c99 -g -O2 -MMD -MP -D_GNU_SOURCE -I./deps/vex
 LDFLAGS = -lm -lpthread
 
+.DEFAULT_GOAL := all
+include tree-sitter.mk
+
+BUILD_CFLAGS = $(CFLAGS) $(TS_CFLAGS)
+BUILD_LDFLAGS = $(LDFLAGS) $(TS_LDFLAGS)
+
 LIBVUB = src/libvub.a
 ENGINE_OBJS = \
     src/vub_math.o \
@@ -27,55 +33,55 @@ TARGETS = \
 
 all: $(TARGETS)
 
-%.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+%.o: %.c $(TS_STAMP)
+	$(CC) $(BUILD_CFLAGS) -c $< -o $@
 
 $(LIBVUB): $(ENGINE_OBJS)
 	$(AR) rcs $@ $^
 
 deps/vex/libvex.a: FORCE
-	$(MAKE) -C deps/vex CC="$(CC)" AR="$(AR)" CFLAGS="$(CFLAGS)"
+	$(MAKE) -C deps/vex CC="$(CC)" AR="$(AR)" CFLAGS="$(CFLAGS)" HAVE_TREE_SITTER=$(HAVE_TREE_SITTER)
 
 FORCE:
 
 src/vub_bench_matrix: src/vub_bench_matrix.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_sequence: src/vub_test_sequence.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_ekg: src/vub_test_ekg.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_features: src/vub_test_features.o $(LIBVUB) deps/vex/libvex.a
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_robustness: src/vub_test_robustness.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_concurrency: src/vub_test_concurrency.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_search: src/vub_test_search.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_regressions: src/vub_test_regressions.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=fdopen -Wl,--wrap=fflush
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS) -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=fdopen -Wl,--wrap=fflush
 
 src/vub_test_support: src/vub_test_support.o $(LIBVUB) deps/vex/libvex.a
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_search_regressions: src/vub_test_search_regressions.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_math: src/vub_test_math.o $(LIBVUB)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 indent:
 	clang-format -i src/*.c src/*.h deps/vex/*.c deps/vex/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h deps/vex/*.c deps/vex/*.h 2>/dev/null || true
 
 clean:
-	rm -f src/*.o src/*.d $(TARGETS)
+	rm -f src/*.o src/*.d $(TARGETS) .vub-tree-sitter-*
 	$(MAKE) -C deps/vex clean
 
 check: all

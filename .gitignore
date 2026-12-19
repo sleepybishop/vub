@@ -27,3 +27,4 @@ src/vub_test_regressions
 src/vub_test_support
 src/vub_test_search_regressions
 src/vub_test_math
+.vub-tree-sitter-*
