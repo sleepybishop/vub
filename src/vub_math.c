@@ -705,6 +705,9 @@ float vub_compute_euclidean_distance(const float *a, const float *b, int dim) {
   if (float_distance_safe(dist, dim)) {
     return dist;
   }
+  if (dist == 0.0f && memcmp(a, b, (size_t)dim * sizeof(float)) == 0) {
+    return 0.0f;
+  }
   double wide_sum = 0.0;
   int i;
   for (i = 0; i < dim; i++) {
@@ -740,7 +743,8 @@ double vub_compute_vector_norm(const float *a, int dim) {
 float vub_compute_cosine_similarity_with_norms(const float *a, const float *b,
                                                int dim, double norm_a,
                                                double norm_b) {
-  if (dim <= 0 || norm_a == 0.0 || norm_b == 0.0) {
+  if (dim <= 0 || !(norm_a > 0.0) || !(norm_b > 0.0) || !isfinite(norm_a) ||
+      !isfinite(norm_b)) {
     return 0.0f;
   }
   ensure_math_dispatch();
@@ -770,6 +774,14 @@ void vub_quantize_sq8(const float *src, int8_t *dst, int dim, double *out_scale,
   double max_abs = 0.0;
   int i;
   for (i = 0; i < dim; i++) {
+    if (!isfinite(src[i])) {
+      memset(dst, 0, (size_t)dim);
+      if (out_scale)
+        *out_scale = 0.0;
+      if (out_norm)
+        *out_norm = 0.0;
+      return;
+    }
     double v = fabs((double)src[i]);
     if (v > max_abs)
       max_abs = v;
@@ -815,7 +827,7 @@ double vub_compute_sq8_norm(const int8_t *q, int dim, double scale) {
 
 float vub_compute_sq8_dot_product(const float *a, const int8_t *q, int dim,
                                   double scale) {
-  if (dim <= 0 || scale == 0.0)
+  if (dim <= 0 || scale == 0.0 || !isfinite(scale))
     return 0.0f;
   ensure_math_dispatch();
   float raw_dot = fn_compute_sq8_raw_dot(a, q, dim);
@@ -856,7 +868,8 @@ float vub_compute_sq8_cosine_similarity_with_norms(const float *a,
                                                    const int8_t *q, int dim,
                                                    double norm_a, double norm_q,
                                                    double scale) {
-  if (dim <= 0 || norm_a == 0.0 || norm_q == 0.0 || scale <= 0.0) {
+  if (dim <= 0 || !(norm_a > 0.0) || !(norm_q > 0.0) || !(scale > 0.0) ||
+      !isfinite(norm_a) || !isfinite(norm_q) || !isfinite(scale)) {
     return 0.0f;
   }
   ensure_math_dispatch();

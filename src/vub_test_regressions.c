@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int tests, failures;
@@ -572,13 +573,212 @@ static int result_materialization_oom(void) {
   return okay;
 }
 
+static int tag_padding_and_nonregular_load(const char *dir, const char *path) {
+  vub_ctx_t *c = context(4), *loaded = context(4);
+  if (!c || !loaded) {
+    vub_destroy(c);
+    vub_destroy(loaded);
+    return 0;
+  }
+  float v[2] = {1.0f, 0.0f};
+  vub_segment_t seg = {.vector = v, .boost = 1.0f};
+  memset(seg.tag, 0x5A, sizeof(seg.tag));
+  memcpy(seg.tag, "tag", 4);
+  int okay = vub_insert_segments(c, "padded", &seg, 1, NULL, 0) == 0;
+  vub_entry_t *stored = vub_find(c, "padded");
+  okay &= stored && strcmp(stored->segments[0].tag, "tag") == 0;
+  for (size_t i = 4; okay && i < sizeof(stored->segments[0].tag); i++) {
+    okay &= stored->segments[0].tag[i] == '\0';
+  }
+  okay &= vub_save(c, path) == 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    okay = 0;
+  } else {
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+      if (ch == 0x5A) {
+        okay = 0;
+        break;
+      }
+    }
+    fclose(f);
+  }
+  okay &= vub_load(loaded, path) == 0 && vub_find(loaded, "padded") != NULL;
+  okay &= vub_load(loaded, dir) == -2 && vub_count(loaded) == 1 &&
+          vub_find(loaded, "padded") != NULL;
+  vub_destroy(loaded);
+  vub_destroy(c);
+  return okay;
+}
+
+static int stale_delete_and_delta_churn(void) {
+  vub_config_t cfg = {.dimension = 2,
+                      .max_entries = 64,
+                      .metric = VUB_METRIC_EUCLIDEAN,
+                      .hnsw_m = 4,
+                      .hnsw_ef_construction = 16,
+                      .hnsw_ef_search = 16,
+                      .hnsw_delta_limit = 8};
+  vub_ctx_t *c = vub_init(&cfg);
+  if (!c) {
+    return 0;
+  }
+  int okay = 1;
+  for (int i = 0; i < 16 && okay; i++) {
+    char id[32];
+    snprintf(id, sizeof(id), "d_%d", i);
+    okay &= insert(c, id, (float)i) == 0;
+  }
+  okay &= vub_compact_index(c) == 0 && vub_pending_hnsw_nodes(c) == 0;
+  /* tail deletes leave hnsw_delta_nodes at 0 while accumulating stale nodes */
+  for (int i = 15; i >= 6 && okay; i--) {
+    char id[32];
+    snprintf(id, sizeof(id), "d_%d", i);
+    okay &= vub_delete(c, id) == 0;
+  }
+  okay &= vub_count(c) == 6 && query(c, 1, "d_5", 5.0f);
+  /* delete remaining entries and confirm empty graph returns cleanly */
+  for (int i = 5; i >= 0 && okay; i--) {
+    char id[32];
+    snprintf(id, sizeof(id), "d_%d", i);
+    okay &= vub_delete(c, id) == 0;
+  }
+  okay &= vub_count(c) == 0 && vub_pending_hnsw_nodes(c) == 0 &&
+          query(c, 1, NULL, 0.0f);
+
+  /* deleting all vectors while a sequence survives releases the stale graph */
+  vub_seq_event_t ev = {.feature_hash = 41, .timestamp = 1.0f};
+  okay &= vub_insert_sequence(c, "seq_keep", &ev, 1) == 0 &&
+          insert(c, "v_0", 1.0f) == 0 && insert(c, "v_1", 2.0f) == 0 &&
+          vub_compact_index(c) == 0 && vub_delete(c, "v_0") == 0 &&
+          vub_delete(c, "v_1") == 0 && vub_count(c) == 1 &&
+          vub_pending_hnsw_nodes(c) == 0 && query(c, 1, NULL, 0.0f) &&
+          match(c, 41, "seq_keep");
+  /* overwriting the last vector with a sequence also releases the stale graph
+   */
+  vub_seq_event_t ev2 = {.feature_hash = 42, .timestamp = 2.0f};
+  okay &= insert(c, "v_2", 3.0f) == 0 && vub_compact_index(c) == 0 &&
+          vub_insert_sequence(c, "v_2", &ev2, 1) == 1 && vub_count(c) == 2 &&
+          vub_pending_hnsw_nodes(c) == 0 && query(c, 1, NULL, 0.0f) &&
+          match(c, 41, "seq_keep") && match(c, 42, "v_2");
+  vub_destroy(c);
+  return okay;
+}
+
+typedef struct {
+  const char *path;
+  const uint8_t *snapshot;
+  size_t snapshot_size;
+  int stop;
+} trunc_worker_t;
+
+static void *trunc_worker_fn(void *arg) {
+  trunc_worker_t *w = (trunc_worker_t *)arg;
+  while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
+    int fd = open(w->path, O_WRONLY);
+    if (fd >= 0) {
+      (void)ftruncate(fd, 0);
+      (void)ftruncate(fd, 16);
+      size_t off = 0;
+      while (off < w->snapshot_size) {
+        ssize_t n = write(fd, w->snapshot + off, w->snapshot_size - off);
+        if (n <= 0) {
+          break;
+        }
+        off += (size_t)n;
+      }
+      close(fd);
+    }
+  }
+  return NULL;
+}
+
+static int fifo_and_truncation_load(const char *dir, const char *path) {
+  vub_config_t cfg = {
+      .dimension = 64, .max_entries = 256, .metric = VUB_METRIC_EUCLIDEAN};
+  vub_ctx_t *src = vub_init(&cfg), *dst = vub_init(&cfg);
+  if (!src || !dst) {
+    vub_destroy(src);
+    vub_destroy(dst);
+    return 0;
+  }
+  float vec[64] = {0};
+  int okay = 1;
+  for (int i = 0; i < 128 && okay; i++) {
+    char id[32];
+    snprintf(id, sizeof(id), "bulk_%d", i);
+    vec[0] = (float)i;
+    vub_segment_t seg = {.vector = vec, .boost = 1.0f};
+    okay &= vub_insert_segments(src, id, &seg, 1, NULL, 0) == 0;
+  }
+  vec[0] = 42.0f;
+  vub_segment_t live_seg = {.vector = vec, .boost = 1.0f};
+  okay &= vub_insert_segments(dst, "live", &live_seg, 1, NULL, 0) == 0;
+  okay &= vub_save(src, path) == 0;
+
+  /* reject a writerless FIFO immediately without blocking */
+  char fifo_path[256];
+  snprintf(fifo_path, sizeof(fifo_path), "%s/load.fifo", dir);
+  unlink(fifo_path);
+  okay &= mkfifo(fifo_path, 0600) == 0;
+  if (okay) {
+    okay &= vub_load(dst, fifo_path) == -2 && vub_count(dst) == 1 &&
+            vub_find(dst, "live") != NULL;
+    unlink(fifo_path);
+  }
+
+  /* concurrent in-place truncation must fail cleanly instead of SIGBUS */
+  struct stat st;
+  uint8_t *snapshot = NULL;
+  if (okay && stat(path, &st) == 0 && st.st_size > 0) {
+    snapshot = malloc((size_t)st.st_size);
+    FILE *f = fopen(path, "rb");
+    if (!snapshot || !f ||
+        fread(snapshot, 1, (size_t)st.st_size, f) != (size_t)st.st_size) {
+      okay = 0;
+    }
+    if (f) {
+      fclose(f);
+    }
+  } else {
+    okay = 0;
+  }
+  if (okay) {
+    trunc_worker_t worker = {.path = path,
+                             .snapshot = snapshot,
+                             .snapshot_size = (size_t)st.st_size,
+                             .stop = 0};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, trunc_worker_fn, &worker) != 0) {
+      okay = 0;
+    } else {
+      for (int iter = 0; iter < 40 && okay; iter++) {
+        int rc = vub_load(dst, path);
+        if (rc == 0) {
+          okay &= vub_count(dst) == 128 && vub_find(dst, "bulk_0") != NULL;
+        } else {
+          okay &= (rc == -2 || rc == -4) &&
+                  (vub_count(dst) == 1 || vub_count(dst) == 128);
+        }
+      }
+      __atomic_store_n(&worker.stop, 1, __ATOMIC_RELEASE);
+      pthread_join(thread, NULL);
+    }
+  }
+  free(snapshot);
+  vub_destroy(dst);
+  vub_destroy(src);
+  return okay;
+}
+
 int main(void) {
   char directory[] = "/tmp/vub-regressions-XXXXXX";
   if (!mkdtemp(directory))
     return 1;
   char path[256];
   snprintf(path, sizeof(path), "%s/state.bin", directory);
-  printf("1..11\n");
+  printf("1..14\n");
   check(delta_reuse(),
         "delta queue stays unique and bounded through slot reuse");
   check(colliding_ids(), "ID collisions remain findable after moving entries");
@@ -601,6 +801,12 @@ int main(void) {
       "arena enforces 16-byte alignment, rejects overflow, and rewinds pages");
   check(result_materialization_oom(),
         "result materialization OOM frees partial results and returns -2");
+  check(tag_padding_and_nonregular_load(directory, path),
+        "tag padding is zeroed on store/save and load rejects directories");
+  check(stale_delete_and_delta_churn(),
+        "tail deletions compact stale graphs and release empty HNSW indexes");
+  check(fifo_and_truncation_load(directory, path),
+        "load rejects FIFOs without blocking and survives in-place truncation");
   unlink(path);
   rmdir(directory);
   return failures != 0;

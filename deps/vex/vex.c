@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,14 +12,14 @@
 #include <unistd.h>
 
 /* murmurhash3_x86_32 over raw byte sequences */
-static uint32_t murmur3_32_bytes(const void *data, int len) {
+static uint32_t murmur3_32_bytes(const void *data, size_t len) {
   const uint8_t *bytes = (const uint8_t *)data;
-  const int nblocks = len / 4;
+  const size_t nblocks = len / 4;
   uint32_t h1 = 0;
   const uint32_t c1 = 0xcc9e2d51U;
   const uint32_t c2 = 0x1b873593U;
 
-  int i;
+  size_t i;
   for (i = 0; i < nblocks; i++) {
     uint32_t k1;
     memcpy(&k1, bytes + (i * 4), sizeof(uint32_t));
@@ -60,8 +61,8 @@ static uint32_t murmur3_32_bytes(const void *data, int len) {
 /* case-insensitive murmurhash3_x86_32 for text and code tokens */
 static uint32_t murmur3_32_lower(const char *str) {
   uint8_t buf[256];
-  int len = 0;
-  while (*str && len < (int)sizeof(buf)) {
+  size_t len = 0;
+  while (*str && len < sizeof(buf)) {
     buf[len++] = (uint8_t)tolower((unsigned char)*str++);
   }
   return murmur3_32_bytes(buf, len);
@@ -527,9 +528,32 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
   return seg_count;
 }
 
+static int create_cloexec_pipe(int p[2]) {
+#if (defined(__linux__) && defined(_GNU_SOURCE)) ||                            \
+    ((defined(__FreeBSD__) || defined(__OpenBSD__) ||                          \
+      defined(__DragonFly__)) &&                                               \
+     defined(__BSD_VISIBLE) && __BSD_VISIBLE) ||                               \
+    (defined(__NetBSD__) && defined(_NETBSD_SOURCE))
+  return pipe2(p, O_CLOEXEC);
+#else
+  if (pipe(p) < 0) {
+    return -1;
+  }
+  if (fcntl(p[0], F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(p[1], F_SETFD, FD_CLOEXEC) < 0) {
+    int saved = errno;
+    close(p[0]);
+    close(p[1]);
+    errno = saved;
+    return -1;
+  }
+  return 0;
+#endif
+}
+
 static FILE *safe_popen_read(char *const argv[], pid_t *pid_out) {
   int p[2];
-  if (pipe(p) < 0)
+  if (create_cloexec_pipe(p) < 0)
     return NULL;
 
   pid_t pid = fork();
@@ -544,7 +568,7 @@ static FILE *safe_popen_read(char *const argv[], pid_t *pid_out) {
     dup2(p[1], STDOUT_FILENO);
     close(p[1]);
 
-    int devnull = open("/dev/null", O_WRONLY);
+    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (devnull >= 0) {
       dup2(devnull, STDERR_FILENO);
       close(devnull);
@@ -583,6 +607,7 @@ typedef struct {
   size_t next;
   size_t parent;
   char type;
+  uint8_t is_key;
 } json_token_t;
 
 typedef struct {
@@ -657,8 +682,8 @@ static int json_value(json_parser_t *parser) {
     }
     size_t index = parser->count++;
     const char *start = parser->cursor;
-    parser->tokens[index] =
-        (json_token_t){.text = start, .type = type, .parent = parent};
+    parser->tokens[index] = (json_token_t){
+        .text = start, .type = type, .parent = parent, .is_key = (uint8_t)key};
     if (type == '{' || type == '[') {
       parent = index;
       parser->cursor++;
@@ -798,6 +823,420 @@ static size_t ast_next(const json_token_t *tokens, size_t node, size_t root,
   return tokens[root].next;
 }
 
+static int json_int_value(const json_token_t *token, int *out) {
+  if (!token || !token->text || !isdigit((unsigned char)token->text[0])) {
+    return 0;
+  }
+  char *end = NULL;
+  errno = 0;
+  long value = strtol(token->text, &end, 10);
+  if (errno == ERANGE || end == token->text || value < 0 || value > INT_MAX) {
+    return 0;
+  }
+  *out = (int)value;
+  return 1;
+}
+
+typedef struct {
+  size_t cursor;
+  int in_main;
+  int line;
+} ast_loc_state_t;
+
+typedef struct {
+  int valid;
+  int in_main;
+  int offset;
+  int line;
+  int col;
+  int tok_len;
+  int from_macro;
+} ast_loc_point_t;
+
+typedef struct {
+  char *data;
+  size_t len;
+} ast_source_t;
+
+static int ast_point_end_offset(const ast_loc_point_t *pt) {
+  if (pt->tok_len > 0 && pt->offset <= INT_MAX - pt->tok_len) {
+    return pt->offset + pt->tok_len;
+  }
+  return pt->offset;
+}
+
+static void ast_source_advance_char(char c, int *line, int *col) {
+  if (c == '\n') {
+    (*line)++;
+    *col = 1;
+  } else {
+    (*col)++;
+  }
+}
+
+/* skip whitespace and comments while tracking line and column */
+static size_t ast_skip_ws_comments(const ast_source_t *source, size_t pos,
+                                   int *line, int *col) {
+  while (pos < source->len) {
+    char c = source->data[pos];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+        c == '\f') {
+      ast_source_advance_char(c, line, col);
+      pos++;
+      continue;
+    }
+    if (c == '/' && pos + 1 < source->len && source->data[pos + 1] == '/') {
+      while (pos < source->len && source->data[pos] != '\n') {
+        ast_source_advance_char(source->data[pos], line, col);
+        pos++;
+      }
+      continue;
+    }
+    if (c == '/' && pos + 1 < source->len && source->data[pos + 1] == '*') {
+      ast_source_advance_char(source->data[pos++], line, col);
+      ast_source_advance_char(source->data[pos++], line, col);
+      while (pos < source->len) {
+        if (source->data[pos] == '*' && pos + 1 < source->len &&
+            source->data[pos + 1] == '/') {
+          ast_source_advance_char(source->data[pos++], line, col);
+          ast_source_advance_char(source->data[pos++], line, col);
+          break;
+        }
+        ast_source_advance_char(source->data[pos++], line, col);
+      }
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+/* locate closing ')' of a function-like macro invocation in the main file */
+static int ast_macro_invocation_end(const ast_source_t *source,
+                                    const ast_loc_point_t *exp_pt,
+                                    ast_loc_point_t *out_end) {
+  if (!source || !source->data || !exp_pt || !exp_pt->valid ||
+      !exp_pt->in_main) {
+    return 0;
+  }
+  int end_off = ast_point_end_offset(exp_pt);
+  if (end_off < 0 || (size_t)end_off >= source->len) {
+    return 0;
+  }
+  size_t pos = (size_t)end_off;
+  int line = exp_pt->line;
+  int col = exp_pt->col + (exp_pt->tok_len > 0 ? exp_pt->tok_len : 0);
+  pos = ast_skip_ws_comments(source, pos, &line, &col);
+  if (pos >= source->len || source->data[pos] != '(') {
+    return 0;
+  }
+  int depth = 0;
+  while (pos < source->len) {
+    char c = source->data[pos];
+    if (c == '/' && pos + 1 < source->len &&
+        (source->data[pos + 1] == '/' || source->data[pos + 1] == '*')) {
+      pos = ast_skip_ws_comments(source, pos, &line, &col);
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      char quote = c;
+      ast_source_advance_char(source->data[pos++], &line, &col);
+      while (pos < source->len) {
+        char sc = source->data[pos];
+        ast_source_advance_char(sc, &line, &col);
+        pos++;
+        if (sc == '\\' && pos < source->len) {
+          ast_source_advance_char(source->data[pos], &line, &col);
+          pos++;
+          continue;
+        }
+        if (sc == quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (c == '(') {
+      depth++;
+    } else if (c == ')') {
+      depth--;
+      if (depth == 0) {
+        if (pos > (size_t)INT_MAX) {
+          return 0;
+        }
+        *out_end = (ast_loc_point_t){.valid = 1,
+                                     .in_main = 1,
+                                     .offset = (int)pos,
+                                     .line = line,
+                                     .col = col,
+                                     .tok_len = 1,
+                                     .from_macro = 0};
+        return 1;
+      }
+    }
+    ast_source_advance_char(c, &line, &col);
+    pos++;
+  }
+  return 0;
+}
+
+static void ast_apply_loc_obj(const json_token_t *tokens, size_t obj,
+                              ast_loc_state_t *state,
+                              const ast_source_t *source,
+                              ast_loc_point_t *out) {
+  if (tokens[obj].type != '{') {
+    return;
+  }
+  size_t spelling = json_property(tokens, obj, "spellingLoc");
+  size_t expansion = json_property(tokens, obj, "expansionLoc");
+  if (spelling < tokens[obj].next && tokens[spelling].type == '{' &&
+      expansion < tokens[obj].next && tokens[expansion].type == '{') {
+    ast_loc_point_t spell_pt = {.line = state->line, .col = 1};
+    ast_loc_point_t exp_pt = {.line = state->line, .col = 1};
+    ast_apply_loc_obj(tokens, spelling, state, source, &spell_pt);
+    ast_apply_loc_obj(tokens, expansion, state, source, &exp_pt);
+    if (out) {
+      size_t is_arg = json_property(tokens, expansion, "isMacroArgExpansion");
+      int macro_arg =
+          is_arg < tokens[expansion].next && tokens[is_arg].type == 't';
+      /* use macro-arg spelling only when it sits inside this invocation */
+      int use_arg_spelling = 0;
+      if (macro_arg && spell_pt.valid && spell_pt.in_main && exp_pt.valid &&
+          exp_pt.in_main && spell_pt.offset >= ast_point_end_offset(&exp_pt)) {
+        ast_loc_point_t inv_end = {0};
+        if (!source || !source->data ||
+            (ast_macro_invocation_end(source, &exp_pt, &inv_end) &&
+             ast_point_end_offset(&spell_pt) <= inv_end.offset)) {
+          use_arg_spelling = 1;
+        }
+      }
+      if (use_arg_spelling) {
+        *out = spell_pt;
+      } else {
+        *out = exp_pt;
+        out->from_macro = 1;
+      }
+    }
+    return;
+  }
+  if (spelling < tokens[obj].next && tokens[spelling].type == '{') {
+    ast_apply_loc_obj(tokens, spelling, state, source, out);
+    return;
+  }
+  if (expansion < tokens[obj].next && tokens[expansion].type == '{') {
+    ast_apply_loc_obj(tokens, expansion, state, source, out);
+    return;
+  }
+  size_t end = tokens[obj].next;
+  size_t included = json_property(tokens, obj, "includedFrom");
+  size_t file = json_property(tokens, obj, "file");
+  if (included < end) {
+    state->in_main = 0;
+  } else if (file < end && tokens[file].type == '"') {
+    state->in_main = 1;
+  }
+  size_t line = json_property(tokens, obj, "line");
+  int parsed = 0;
+  if (line < end && json_int_value(&tokens[line], &parsed)) {
+    state->line = parsed;
+  }
+  if (out) {
+    out->in_main = state->in_main;
+    out->line = state->line;
+    size_t offset = json_property(tokens, obj, "offset");
+    if (offset < end && json_int_value(&tokens[offset], &parsed)) {
+      out->offset = parsed;
+      out->valid = 1;
+    }
+    size_t col = json_property(tokens, obj, "col");
+    if (col < end && json_int_value(&tokens[col], &parsed)) {
+      out->col = parsed;
+    }
+    size_t tok_len = json_property(tokens, obj, "tokLen");
+    if (tok_len < end && json_int_value(&tokens[tok_len], &parsed)) {
+      out->tok_len = parsed;
+    }
+  }
+}
+
+/* advance delta-encoded clang location state up to token index limit */
+static void ast_loc_advance(const json_token_t *tokens, size_t token_count,
+                            size_t limit, ast_loc_state_t *state) {
+  while (state->cursor < limit && state->cursor < token_count) {
+    size_t i = state->cursor;
+    if (tokens[i].is_key && i + 1 < token_count && tokens[i + 1].type == '{') {
+      if (json_string_is(&tokens[i], "includedFrom")) {
+        state->cursor = tokens[i + 1].next;
+        continue;
+      }
+      if (json_string_is(&tokens[i], "loc") ||
+          json_string_is(&tokens[i], "begin") ||
+          json_string_is(&tokens[i], "end") ||
+          json_string_is(&tokens[i], "spellingLoc") ||
+          json_string_is(&tokens[i], "expansionLoc")) {
+        ast_apply_loc_obj(tokens, i + 1, state, NULL, NULL);
+        state->cursor = tokens[i + 1].next;
+        continue;
+      }
+    }
+    state->cursor++;
+  }
+}
+
+static int ast_is_function_kind(const json_token_t *kind) {
+  return json_string_is(kind, "FunctionDecl") ||
+         json_string_is(kind, "CXXMethodDecl") ||
+         json_string_is(kind, "CXXConstructorDecl") ||
+         json_string_is(kind, "CXXDestructorDecl") ||
+         json_string_is(kind, "CXXConversionDecl");
+}
+
+static int ast_parent_kind_is(const json_token_t *tokens, size_t node,
+                              size_t root, const char *kind_name) {
+  if (node == root) {
+    return 0;
+  }
+  size_t siblings = tokens[node].parent;
+  size_t parent = tokens[siblings].parent;
+  size_t pkind = json_property(tokens, parent, "kind");
+  return pkind < tokens[parent].next &&
+         json_string_is(&tokens[pkind], kind_name);
+}
+
+static int ast_has_child_kind(const json_token_t *tokens, size_t inner,
+                              const char *kind_name) {
+  size_t child;
+  for (child = inner + 1; child < tokens[inner].next;
+       child = tokens[child].next) {
+    size_t child_kind = json_property(tokens, child, "kind");
+    if (child_kind < tokens[child].next &&
+        json_string_is(&tokens[child_kind], kind_name)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int ast_loc_exp_offset(const json_token_t *tokens, size_t obj,
+                              int *out_offset, int *out_tok_len) {
+  if (tokens[obj].type != '{') {
+    return 0;
+  }
+  size_t expansion = json_property(tokens, obj, "expansionLoc");
+  if (expansion < tokens[obj].next && tokens[expansion].type == '{') {
+    return ast_loc_exp_offset(tokens, expansion, out_offset, out_tok_len);
+  }
+  size_t offset = json_property(tokens, obj, "offset");
+  int parsed = 0;
+  if (offset >= tokens[obj].next || !json_int_value(&tokens[offset], &parsed)) {
+    return 0;
+  }
+  *out_offset = parsed;
+  if (out_tok_len) {
+    size_t tok_len = json_property(tokens, obj, "tokLen");
+    int len = 0;
+    if (tok_len < tokens[obj].next && json_int_value(&tokens[tok_len], &len)) {
+      *out_tok_len = len;
+    } else {
+      *out_tok_len = 0;
+    }
+  }
+  return 1;
+}
+
+/* detect explicit class template instantiations even without modern metadata */
+static int ast_is_explicit_class_instantiation(const json_token_t *tokens,
+                                               size_t node, size_t inner) {
+  if (json_property(tokens, node, "TemplateInstantiationPattern") <
+      tokens[node].next) {
+    return 1;
+  }
+  size_t range = json_property(tokens, node, "range");
+  if (range >= tokens[node].next || tokens[range].type != '{' ||
+      inner >= tokens[node].next || tokens[inner].type != '[') {
+    return 0;
+  }
+  size_t begin = json_property(tokens, range, "begin");
+  size_t end = json_property(tokens, range, "end");
+  int spec_start = 0, spec_end = 0, spec_end_len = 0;
+  if (begin >= tokens[range].next || end >= tokens[range].next ||
+      !ast_loc_exp_offset(tokens, begin, &spec_start, NULL) ||
+      !ast_loc_exp_offset(tokens, end, &spec_end, &spec_end_len)) {
+    return 0;
+  }
+  if (spec_end_len > 0 && spec_end <= INT_MAX - spec_end_len) {
+    spec_end += spec_end_len;
+  }
+  size_t child;
+  for (child = inner + 1; child < tokens[inner].next;
+       child = tokens[child].next) {
+    size_t ckind = json_property(tokens, child, "kind");
+    if (ckind < tokens[child].next &&
+        (json_string_is(&tokens[ckind], "CXXRecordDecl") ||
+         ast_is_function_kind(&tokens[ckind]))) {
+      size_t cloc = json_property(tokens, child, "loc");
+      int child_off = 0;
+      if (cloc < tokens[child].next &&
+          ast_loc_exp_offset(tokens, cloc, &child_off, NULL)) {
+        return child_off < spec_start || child_off > spec_end;
+      }
+    }
+  }
+  return 0;
+}
+
+static void ast_expand_main_bounds(const ast_loc_point_t *pt,
+                                   ast_loc_point_t *min_start,
+                                   ast_loc_point_t *max_end) {
+  if (!pt->valid || !pt->in_main) {
+    return;
+  }
+  if (!min_start->valid || pt->offset < min_start->offset ||
+      (pt->offset == min_start->offset &&
+       (pt->line < min_start->line ||
+        (pt->line == min_start->line && pt->col < min_start->col)))) {
+    *min_start = *pt;
+  }
+  int pt_end = ast_point_end_offset(pt);
+  int cur_end = max_end->valid ? ast_point_end_offset(max_end) : -1;
+  if (!max_end->valid || pt_end > cur_end ||
+      (pt_end == cur_end &&
+       (pt->line > max_end->line ||
+        (pt->line == max_end->line && pt->col > max_end->col)))) {
+    *max_end = *pt;
+  }
+}
+
+/* scan descendant locations when a function's range crosses into an include */
+static void ast_scan_subtree_main_bounds(const json_token_t *tokens,
+                                         size_t token_count, size_t limit,
+                                         ast_loc_state_t state,
+                                         const ast_source_t *source,
+                                         ast_loc_point_t *min_start,
+                                         ast_loc_point_t *max_end) {
+  while (state.cursor < limit && state.cursor < token_count) {
+    size_t i = state.cursor;
+    if (tokens[i].is_key && i + 1 < token_count && tokens[i + 1].type == '{') {
+      if (json_string_is(&tokens[i], "includedFrom")) {
+        state.cursor = tokens[i + 1].next;
+        continue;
+      }
+      if (json_string_is(&tokens[i], "loc") ||
+          json_string_is(&tokens[i], "begin") ||
+          json_string_is(&tokens[i], "end") ||
+          json_string_is(&tokens[i], "spellingLoc") ||
+          json_string_is(&tokens[i], "expansionLoc")) {
+        ast_loc_point_t pt = {.line = state.line, .col = 1};
+        ast_apply_loc_obj(tokens, i + 1, &state, source, &pt);
+        ast_expand_main_bounds(&pt, min_start, max_end);
+        state.cursor = tokens[i + 1].next;
+        continue;
+      }
+    }
+    state.cursor++;
+  }
+}
+
 static void ast_histogram(const json_token_t *tokens, size_t root,
                           float *vector, int dimension) {
   size_t node;
@@ -805,46 +1244,168 @@ static void ast_histogram(const json_token_t *tokens, size_t root,
        node = ast_next(tokens, node, root, 1)) {
     size_t kind = json_property(tokens, node, "kind");
     if (kind < tokens[node].next && tokens[kind].type == '"') {
-      uint32_t hash =
-          murmur3_32_bytes(tokens[kind].text, (int)tokens[kind].length);
+      uint32_t hash = murmur3_32_bytes(tokens[kind].text, tokens[kind].length);
       vector[hash % (uint32_t)dimension] += 1.0f;
     }
   }
 }
 
-static int ast_segments(const json_token_t *tokens, size_t root, float *vector,
+static int ast_segments(const json_token_t *tokens, size_t token_count,
+                        size_t root, const ast_source_t *source, float *vector,
                         int dimension, vex_segment_t *segments,
                         int max_segments, int *count) {
+  ast_loc_state_t loc_state = {.cursor = root, .in_main = 0, .line = 1};
   size_t node = root;
   while (node < tokens[root].next && *count < max_segments) {
     int descend = 1;
+    ast_loc_advance(tokens, token_count, node, &loc_state);
     size_t kind = json_property(tokens, node, "kind");
     size_t inner = json_property(tokens, node, "inner");
+    size_t implicit = json_property(tokens, node, "isImplicit");
+    int is_implicit =
+        implicit < tokens[node].next && tokens[implicit].type == 't';
+    /* skip implicit and explicit class template instantiations */
     if (kind < tokens[node].next &&
-        json_string_is(&tokens[kind], "FunctionDecl") &&
-        inner < tokens[node].next && tokens[inner].type == '[') {
-      size_t child;
-      for (child = inner + 1; child < tokens[inner].next;
-           child = tokens[child].next) {
-        size_t child_kind = json_property(tokens, child, "kind");
-        if (child_kind < tokens[child].next &&
-            (json_string_is(&tokens[child_kind], "CompoundStmt") ||
-             json_string_is(&tokens[child_kind], "CXXTryStmt"))) {
+        json_string_is(&tokens[kind], "ClassTemplateSpecializationDecl") &&
+        (ast_parent_kind_is(tokens, node, root, "ClassTemplateDecl") ||
+         ast_is_explicit_class_instantiation(tokens, node, inner))) {
+      descend = 0;
+    } else if (!is_implicit && kind < tokens[node].next &&
+               ast_is_function_kind(&tokens[kind]) &&
+               inner < tokens[node].next && tokens[inner].type == '[') {
+      /* skip function template instantiations while keeping primary patterns */
+      int is_fn_inst =
+          json_property(tokens, node, "TemplateInstantiationPattern") <
+              tokens[node].next ||
+          (ast_parent_kind_is(tokens, node, root, "FunctionTemplateDecl") &&
+           ast_has_child_kind(tokens, inner, "TemplateArgument"));
+      if (is_fn_inst) {
+        descend = 0;
+        node = ast_next(tokens, node, root, descend);
+        continue;
+      }
+      size_t loc = json_property(tokens, node, "loc");
+      size_t range = json_property(tokens, node, "range");
+      ast_loc_point_t loc_pt = {
+          .in_main = loc_state.in_main, .line = loc_state.line, .col = 1};
+      ast_loc_point_t begin_pt = {.line = 1, .col = 1};
+      ast_loc_point_t end_pt = {.line = 1, .col = 1};
+      if (loc < tokens[node].next && tokens[loc].type == '{') {
+        ast_apply_loc_obj(tokens, loc, &loc_state, source, &loc_pt);
+        loc_state.cursor = tokens[loc].next;
+      }
+      if (range < tokens[node].next && tokens[range].type == '{') {
+        size_t begin = json_property(tokens, range, "begin");
+        size_t end = json_property(tokens, range, "end");
+        if (begin < tokens[range].next && tokens[begin].type == '{') {
+          ast_apply_loc_obj(tokens, begin, &loc_state, source, &begin_pt);
+        }
+        if (end < tokens[range].next && tokens[end].type == '{') {
+          ast_apply_loc_obj(tokens, end, &loc_state, source, &end_pt);
+        }
+        loc_state.cursor = tokens[range].next;
+      }
+      int loc_in_main = loc_pt.in_main;
+      if (loc_in_main) {
+        size_t child;
+        size_t body_node = tokens[inner].next;
+        for (child = inner + 1; child < tokens[inner].next;
+             child = tokens[child].next) {
+          size_t child_kind = json_property(tokens, child, "kind");
+          if (child_kind < tokens[child].next &&
+              (json_string_is(&tokens[child_kind], "CompoundStmt") ||
+               json_string_is(&tokens[child_kind], "CXXTryStmt"))) {
+            body_node = child;
+            break;
+          }
+        }
+        if (body_node < tokens[inner].next) {
+          ast_loc_point_t min_start = {.line = 1, .col = 1};
+          ast_loc_point_t max_end = {.line = 1, .col = 1};
+          ast_expand_main_bounds(&loc_pt, &min_start, &max_end);
+          ast_expand_main_bounds(&begin_pt, &min_start, &max_end);
+          ast_expand_main_bounds(&end_pt, &min_start, &max_end);
+          if (end_pt.valid && end_pt.in_main && end_pt.from_macro) {
+            ast_loc_point_t inv_end = {0};
+            if (ast_macro_invocation_end(source, &end_pt, &inv_end)) {
+              ast_expand_main_bounds(&inv_end, &min_start, &max_end);
+            }
+          }
+          if (!begin_pt.valid || !begin_pt.in_main || !end_pt.valid ||
+              !end_pt.in_main) {
+            ast_scan_subtree_main_bounds(tokens, token_count, tokens[node].next,
+                                         loc_state, source, &min_start,
+                                         &max_end);
+          }
+          int start_offset = min_start.valid ? min_start.offset : 0;
+          int start_line = min_start.valid ? min_start.line : loc_pt.line;
+          int start_col = min_start.valid ? min_start.col : loc_pt.col;
+          int end_offset =
+              max_end.valid ? ast_point_end_offset(&max_end) : start_offset;
+          int end_line = max_end.valid ? max_end.line : start_line;
+          int end_col = max_end.valid ? max_end.col : start_col;
+          if (end_offset < start_offset) {
+            end_offset = start_offset;
+          }
+          if (end_line < start_line ||
+              (end_line == start_line && end_col < start_col)) {
+            end_line = start_line;
+            end_col = start_col;
+          }
           memset(vector, 0, (size_t)dimension * sizeof(*vector));
           ast_histogram(tokens, node, vector, dimension);
-          if (!emit_segment(&segments[*count], vector, dimension, 0, 0, 1, 1, 1,
-                            1, "code")) {
+          if (!emit_segment(&segments[*count], vector, dimension, start_offset,
+                            end_offset, start_line, start_col, end_line,
+                            end_col, "code")) {
             return 0;
           }
           (*count)++;
           descend = 0;
-          break;
         }
       }
     }
     node = ast_next(tokens, node, root, descend);
   }
   return 1;
+}
+
+static void ast_load_source(const char *filepath, ast_source_t *out) {
+  out->data = NULL;
+  out->len = 0;
+  FILE *f = fopen(filepath, "rb");
+  if (!f) {
+    return;
+  }
+  size_t cap = 4096;
+  size_t len = 0;
+  char *buf = malloc(cap);
+  if (!buf) {
+    fclose(f);
+    return;
+  }
+  for (;;) {
+    size_t n = fread(buf + len, 1, cap - len, f);
+    len += n;
+    if (feof(f)) {
+      break;
+    }
+    if (ferror(f) || cap > SIZE_MAX / 2) {
+      free(buf);
+      fclose(f);
+      return;
+    }
+    cap *= 2;
+    char *grown = realloc(buf, cap);
+    if (!grown) {
+      free(buf);
+      fclose(f);
+      return;
+    }
+    buf = grown;
+  }
+  fclose(f);
+  out->data = buf;
+  out->len = len;
 }
 
 /* parse AST child edges and emit one histogram per function definition */
@@ -905,13 +1466,17 @@ int vex_parse_code_ast(const char *filepath, int dimension,
       }
     }
   }
+  ast_source_t source = {0};
   if (!error) {
+    ast_load_source(filepath, &source);
     vector = calloc((size_t)dimension, sizeof(*vector));
-    if (!vector || !ast_segments(parser.tokens, 0, vector, dimension, segments,
-                                 max_segments, &count)) {
+    if (!vector ||
+        !ast_segments(parser.tokens, parser.count, 0, &source, vector,
+                      dimension, segments, max_segments, &count)) {
       error = -2;
     }
   }
+  free(source.data);
   free(vector);
   free(parser.tokens);
   free(json);
@@ -1011,8 +1576,8 @@ int vex_parse_code_llvm(const char *filepath, int dimension,
       mnemonic[m_idx] = '\0';
 
       if (m_idx > 0) {
-        int dim =
-            (int)(murmur3_32_bytes(mnemonic, m_idx) % (uint32_t)dimension);
+        int dim = (int)(murmur3_32_bytes(mnemonic, (size_t)m_idx) %
+                        (uint32_t)dimension);
         vector[dim] += 1.0f;
       }
     }
