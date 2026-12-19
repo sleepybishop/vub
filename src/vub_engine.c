@@ -15,7 +15,6 @@
 #include <unistd.h>
 
 #define VUB_HNSW_MAX_LEVEL 31
-#define VUB_FILE_MAGIC 0x32425556U /* "VUB2" */
 #define VUB_STACK_TOP_K 64
 
 typedef struct vub_id_slot {
@@ -1197,7 +1196,7 @@ int vub_query_recent(vub_ctx_t *ctx, const float *query_vector,
   return out_count;
 }
 
-/* binary persistence with VUB2 magic and fixed-width integers */
+/* Binary persistence with a versioned signature and fixed-width integers. */
 static int vub_write_bytes(FILE *f, const void *data, size_t size) {
   return size == 0 || fwrite(data, 1, size, f) == size;
 }
@@ -1233,11 +1232,10 @@ int vub_save(vub_ctx_t *ctx, const char *filepath) {
     return -1;
   }
 
-  uint32_t magic = VUB_FILE_MAGIC;
   int32_t dim32 = (int32_t)ctx->dimension;
   int32_t metric32 = (int32_t)ctx->metric;
   int32_t count32 = (int32_t)ctx->current_count;
-  if (!vub_write_bytes(f, &magic, sizeof(magic)) ||
+  if (!vub_write_bytes(f, VUB_FILE_MAGIC, sizeof(VUB_FILE_MAGIC) - 1) ||
       !vub_write_bytes(f, &dim32, sizeof(dim32)) ||
       !vub_write_bytes(f, &metric32, sizeof(metric32)) ||
       !vub_write_bytes(f, &count32, sizeof(count32))) {
@@ -1402,7 +1400,7 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
 
   struct stat st;
   if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
-      st.st_size < (off_t)(4 * sizeof(uint32_t)) ||
+      st.st_size < (off_t)(sizeof(VUB_FILE_MAGIC) - 1 + 3 * sizeof(int32_t)) ||
       (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
     close(fd);
     return -2;
@@ -1427,10 +1425,10 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   reader.remaining = (size_t)st.st_size;
   reader.io_error = 0;
 
-  uint32_t magic = 0;
+  char magic[sizeof(VUB_FILE_MAGIC) - 1];
   int32_t dim32 = 0, metric32 = 0, count32 = 0;
-  if (!vub_read_bytes(&reader, &magic, sizeof(magic)) ||
-      magic != VUB_FILE_MAGIC ||
+  if (!vub_read_bytes(&reader, magic, sizeof(magic)) ||
+      memcmp(magic, VUB_FILE_MAGIC, sizeof(magic)) != 0 ||
       !vub_read_bytes(&reader, &dim32, sizeof(dim32)) ||
       !vub_read_bytes(&reader, &metric32, sizeof(metric32)) ||
       !vub_read_bytes(&reader, &count32, sizeof(count32)) ||

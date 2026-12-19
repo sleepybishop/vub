@@ -141,6 +141,10 @@ int vub_query_range(vub_ctx_t *ctx, const float *query_vector, float start_time,
                     float end_time, const char *filter_tag, int top_k,
                     vub_query_result_t *results);
 
+/* On-disk format signature. Older versions require rebuilding from source. */
+#define VUB_FILE_MAGIC_PREFIX "VUB"
+#define VUB_FILE_MAGIC VUB_FILE_MAGIC_PREFIX "3"
+
 /* persistence functions */
 int vub_save(vub_ctx_t *ctx, const char *filepath);
 int vub_load(vub_ctx_t *ctx, const char *filepath);

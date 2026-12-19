@@ -177,20 +177,23 @@ int main(void) {
         "loads a valid database with an unaligned ID length");
 
   int fd = open(corrupt_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  uint32_t bad_magic_header[] = {0x31425556U, 3U, 0U, 1U};
-  int wrote_bad_magic =
-      fd >= 0 && write(fd, bad_magic_header, sizeof(bad_magic_header)) ==
-                     (ssize_t)sizeof(bad_magic_header);
+  /* This is a complete empty database in the previous file format. */
+  int32_t legacy_header[] = {3, VUB_METRIC_COSINE, 0};
+  int wrote_legacy = fd >= 0 && write(fd, "VUB2", 4) == 4 &&
+                     write(fd, legacy_header, sizeof(legacy_header)) ==
+                         (ssize_t)sizeof(legacy_header);
   if (fd >= 0)
     close(fd);
-  check(wrote_bad_magic && vub_load(ctx, corrupt_path) == -4,
-        "rejects a file with an invalid magic version header");
+  check(wrote_legacy && vub_load(ctx, corrupt_path) == -4,
+        "rejects a complete database in the previous VUB2 format");
 
   fd = open(corrupt_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  uint32_t trunc_header[] = {0x32425556U, 3U, 0U, 1U};
-  int wrote_corrupt =
-      fd >= 0 && write(fd, trunc_header, sizeof(trunc_header)) ==
-                     (ssize_t)sizeof(trunc_header);
+  int32_t trunc_header[] = {3, VUB_METRIC_COSINE, 1};
+  int wrote_corrupt = fd >= 0 &&
+                      write(fd, VUB_FILE_MAGIC, sizeof(VUB_FILE_MAGIC) - 1) ==
+                          (ssize_t)(sizeof(VUB_FILE_MAGIC) - 1) &&
+                      write(fd, trunc_header, sizeof(trunc_header)) ==
+                          (ssize_t)sizeof(trunc_header);
   if (fd >= 0)
     close(fd);
   check(wrote_corrupt && vub_load(ctx, corrupt_path) != 0,
