@@ -27,4 +27,6 @@ src/vub_test_regressions
 src/vub_test_support
 src/vub_test_search_regressions
 src/vub_test_math
+tools/vub_code/vub_code
+.vub-code.idx
 .vub-tree-sitter-*

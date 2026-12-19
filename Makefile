@@ -12,6 +12,7 @@ BUILD_CFLAGS = $(CFLAGS) $(TS_CFLAGS)
 BUILD_LDFLAGS = $(LDFLAGS) $(TS_LDFLAGS)
 
 LIBVUB = src/libvub.a
+TOOLS = tools/vub_code
 ENGINE_OBJS = \
     src/vub_math.o \
     src/vub_engine.o \
@@ -31,7 +32,12 @@ TARGETS = \
     src/vub_test_search_regressions \
     src/vub_test_math
 
-all: $(TARGETS)
+all: $(TARGETS) tools
+
+tools: $(LIBVUB) deps/vex/libvex.a
+	@set -e; for d in $(TOOLS); do \
+		$(MAKE) -C $$d CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" HAVE_TREE_SITTER=$(HAVE_TREE_SITTER) VUB_LIBRARIES_READY=1; \
+	done
 
 %.o: %.c $(TS_STAMP)
 	$(CC) $(BUILD_CFLAGS) -c $< -o $@
@@ -79,13 +85,22 @@ src/vub_test_math: src/vub_test_math.o $(LIBVUB)
 
 indent:
 	clang-format -i src/*.c src/*.h deps/vex/*.c deps/vex/*.h 2>/dev/null || indent -kr -i4 -nut src/*.c src/*.h deps/vex/*.c deps/vex/*.h 2>/dev/null || true
+	@set -e; for d in $(TOOLS); do \
+		$(MAKE) -C $$d indent; \
+	done
 
 clean:
 	rm -f src/*.o src/*.d $(TARGETS) .vub-tree-sitter-*
 	$(MAKE) -C deps/vex clean
+	@set -e; for d in $(TOOLS); do \
+		$(MAKE) -C $$d clean; \
+	done
 
 check: all
 	cd src && prove -v ../t/
+	@set -e; for d in $(TOOLS); do \
+		$(MAKE) -C $$d check CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" HAVE_TREE_SITTER=$(HAVE_TREE_SITTER) VUB_LIBRARIES_READY=1; \
+	done
 
 bench-100k: src/vub_bench_matrix
 	./src/vub_bench_matrix --entries 100000 --operations 200 --writes 1 --threads 4 --segments 1 --dimension 128 --hnsw-delta-limit 1048576 --scale-search
@@ -93,6 +108,6 @@ bench-100k: src/vub_bench_matrix
 bench-1m: src/vub_bench_matrix
 	./src/vub_bench_matrix --entries 1000000 --operations 50 --writes 1 --threads 4 --segments 1 --dimension 128 --hnsw-delta-limit 1048576 --scale-search
 
-.PHONY: FORCE all clean check indent bench-100k bench-1m
+.PHONY: FORCE all tools clean check indent bench-100k bench-1m
 
 -include $(wildcard src/*.d)
