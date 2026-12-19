@@ -117,7 +117,7 @@ static int raw_string_boundaries(const char *path) {
 }
 
 int main(void) {
-  printf("1..24\n");
+  printf("1..26\n");
   char directory[] = "/tmp/vub-support-XXXXXX";
   if (!mkdtemp(directory)) {
     fprintf(stderr, "cannot create support test directory\n");
@@ -338,6 +338,38 @@ int main(void) {
             vex_parse_code_llvm(NULL, 128, segments, 8) == -1 &&
             vex_parse_code_object(text_path, -4, segments, 8) == -1,
         "all VEX parsers reject NULL pointers and non-positive bounds");
+
+  /* verify AST parser filters included headers and preserves main-file lines */
+  const char *ast_included = "#include <stdlib.h>\n"
+                             "int first_fn(int x) {\n"
+                             "  return x + 1;\n"
+                             "}\n"
+                             "int second_fn(int y) {\n"
+                             "  return y * 2;\n"
+                             "}\n";
+  okay = write_text(code_path, ast_included);
+  count = vex_parse_code_ast(code_path, 128, segments, 8);
+  check(okay && count == 2 && segments[0].start_line == 2 &&
+            segments[0].end_line == 4 &&
+            segments[0].start_offset < segments[0].end_offset &&
+            segments[1].start_line == 5 && segments[1].end_line == 7 &&
+            segments[1].start_offset < segments[1].end_offset,
+        "AST parser filters included headers and extracts main-file spans");
+  free_segments(segments, count);
+
+  /* verify AST parser captures C++ constructors, methods, and destructors */
+  const char *ast_cpp = "struct Box {\n"
+                        "  int v;\n"
+                        "  Box(int x) : v(x) {}\n"
+                        "  int get() const { return v; }\n"
+                        "  ~Box() { v = 0; }\n"
+                        "};\n";
+  okay = write_text(cpp_path, ast_cpp);
+  count = vex_parse_code_ast(cpp_path, 128, segments, 8);
+  check(okay && count == 3 && segments[0].start_line == 3 &&
+            segments[1].start_line == 4 && segments[2].start_line == 5,
+        "AST parser emits C++ constructors, methods, and destructors");
+  free_segments(segments, count);
 
   unlink(text_path);
   unlink(code_path);

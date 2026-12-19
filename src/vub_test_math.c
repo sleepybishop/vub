@@ -397,8 +397,47 @@ static int float_overflow_fallbacks(void) {
   return 1;
 }
 
+static int direct_math_edge_guards(void) {
+  float bad_nan[8] = {1.0f, NAN, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float bad_inf[8] = {1.0f, INFINITY, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  int8_t q[8];
+  memset(q, 7, sizeof(q));
+  double scale = 1.0, norm = 1.0;
+  vub_quantize_sq8(bad_nan, q, 8, &scale, &norm);
+  int okay = scale == 0.0 && norm == 0.0;
+  int i;
+  for (i = 0; i < 8; i++) {
+    okay &= q[i] == 0;
+  }
+  memset(q, 7, sizeof(q));
+  scale = 1.0;
+  norm = 1.0;
+  vub_quantize_sq8(bad_inf, q, 8, &scale, &norm);
+  okay &= scale == 0.0 && norm == 0.0;
+  for (i = 0; i < 8; i++) {
+    okay &= q[i] == 0;
+  }
+  float a[33] = {0}, b[33] = {0};
+  int8_t ortho[33] = {0};
+  a[0] = 1.0f;
+  b[0] = 1.0f;
+  ortho[1] = 127;
+  okay &=
+      vub_compute_cosine_similarity_with_norms(a, b, 33, -1.0, 1.0) == 0.0f &&
+      vub_compute_cosine_similarity_with_norms(a, b, 33, NAN, 1.0) == 0.0f &&
+      vub_compute_sq8_cosine_similarity_with_norms(a, ortho, 33, NAN, 1.0,
+                                                   1.0) == 0.0f &&
+      vub_compute_sq8_dot_product(a, ortho, 33, 1.0) == 0.0f &&
+      vub_compute_sq8_dot_product(a, ortho, 33, NAN) == 0.0f &&
+      vub_compute_euclidean_distance(a, b, 33) == 0.0f;
+  a[0] = -0.0f;
+  b[0] = 0.0f;
+  okay &= vub_compute_euclidean_distance(a, b, 33) == 0.0f;
+  return okay;
+}
+
 int main(void) {
-  printf("1..20\n");
+  printf("1..21\n");
   check(concurrent_initialization(),
         "independent contexts initialize concurrently");
   check(math_dimensions(0.25f),
@@ -439,6 +478,9 @@ int main(void) {
   check(ctx && sq8_ranking(ctx, FLT_MAX) &&
             sq8_ranking(ctx, nextafterf(0.0f, 1.0f)),
         "SQ8 cosine handles extreme query magnitudes");
+  check(direct_math_edge_guards(),
+        "direct math kernels guard non-finite inputs, orthogonal SQ8, and "
+        "identical L2");
   vub_destroy(ctx);
   return failures ? 1 : 0;
 }

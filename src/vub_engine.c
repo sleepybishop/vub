@@ -95,8 +95,9 @@ struct vub_ctx {
   int hnsw_ef_search;
   int hnsw_delta_limit;
   int hnsw_delta_nodes;
+  int hnsw_stale_nodes;
   int *hnsw_delta_entries;
-  uint8_t *hnsw_delta_queued;
+  int *hnsw_delta_pos;
   int hnsw_delta_entry_count;
 
   int max_hash_frequency;
@@ -126,10 +127,16 @@ static void vub_read_snapshot_free(vub_ctx_t *snapshot) {
 static void vub_reset_hnsw_delta(vub_ctx_t *ctx) {
   if (ctx->staging_indexes)
     return;
-  ctx->hnsw_delta_nodes = 0;
-  ctx->hnsw_delta_entry_count = 0;
-  memset(ctx->hnsw_delta_queued, 0, (size_t)ctx->max_entries);
   int i;
+  for (i = 0; i < ctx->hnsw_delta_entry_count; i++) {
+    int slot = ctx->hnsw_delta_entries[i];
+    if (slot >= 0 && slot < ctx->max_entries) {
+      ctx->hnsw_delta_pos[slot] = -1;
+    }
+  }
+  ctx->hnsw_delta_nodes = 0;
+  ctx->hnsw_stale_nodes = 0;
+  ctx->hnsw_delta_entry_count = 0;
   for (i = 0; i < ctx->current_count; i++) {
     ctx->entries[i]->in_hnsw = 1;
   }
@@ -314,7 +321,9 @@ static int vub_id_table_insert_raw(vub_id_slot_t *table, size_t capacity,
 
 static void vub_id_table_insert(vub_ctx_t *ctx, const char *id, int entry_idx) {
   if (ctx->id_table_tombstones * 4 >= ctx->id_table_capacity) {
+    /* entry_idx is already installed in ctx->entries and indexed by rehash */
     vub_id_table_rehash(ctx);
+    return;
   }
   (void)vub_id_table_insert_raw(ctx->id_table, ctx->id_table_capacity,
                                 &ctx->id_table_tombstones, ctx->entries, id,
@@ -400,19 +409,20 @@ static inline float vub_apply_boost(vub_metric_t metric, float raw_score,
 }
 
 static void vub_unqueue_hnsw_delta(vub_ctx_t *ctx, int entry_idx) {
-  if (entry_idx < 0 || entry_idx >= ctx->max_entries ||
-      !ctx->hnsw_delta_queued[entry_idx]) {
+  if (entry_idx < 0 || entry_idx >= ctx->max_entries) {
     return;
   }
-  int i;
-  for (i = 0; i < ctx->hnsw_delta_entry_count; i++) {
-    if (ctx->hnsw_delta_entries[i] == entry_idx) {
-      ctx->hnsw_delta_entries[i] =
-          ctx->hnsw_delta_entries[--ctx->hnsw_delta_entry_count];
-      break;
-    }
+  int pos = ctx->hnsw_delta_pos[entry_idx];
+  if (pos < 0) {
+    return;
   }
-  ctx->hnsw_delta_queued[entry_idx] = 0;
+  int last = --ctx->hnsw_delta_entry_count;
+  if (pos != last) {
+    int moved_slot = ctx->hnsw_delta_entries[last];
+    ctx->hnsw_delta_entries[pos] = moved_slot;
+    ctx->hnsw_delta_pos[moved_slot] = pos;
+  }
+  ctx->hnsw_delta_pos[entry_idx] = -1;
 }
 
 static void vub_delta_remove_slot(vub_ctx_t *ctx, int slot) {
@@ -420,11 +430,19 @@ static void vub_delta_remove_slot(vub_ctx_t *ctx, int slot) {
     return;
   }
   vub_entry_t *entry = ctx->entries[slot];
-  if (entry && !entry->in_hnsw && entry->segment_count > 0) {
-    if (ctx->hnsw_delta_nodes >= entry->segment_count) {
-      ctx->hnsw_delta_nodes -= entry->segment_count;
-    } else {
-      ctx->hnsw_delta_nodes = 0;
+  if (entry && entry->segment_count > 0) {
+    if (!entry->in_hnsw) {
+      if (ctx->hnsw_delta_nodes >= entry->segment_count) {
+        ctx->hnsw_delta_nodes -= entry->segment_count;
+      } else {
+        ctx->hnsw_delta_nodes = 0;
+      }
+    } else if (ctx->hnsw_index) {
+      if (ctx->hnsw_stale_nodes <= INT_MAX - entry->segment_count) {
+        ctx->hnsw_stale_nodes += entry->segment_count;
+      } else {
+        ctx->hnsw_stale_nodes = INT_MAX;
+      }
     }
   }
   vub_unqueue_hnsw_delta(ctx, slot);
@@ -443,9 +461,10 @@ static void vub_delta_add_slot(vub_ctx_t *ctx, int slot) {
   } else {
     ctx->hnsw_delta_nodes = INT_MAX;
   }
-  if (ctx->hnsw_index && !ctx->hnsw_delta_queued[slot]) {
-    ctx->hnsw_delta_queued[slot] = 1;
-    ctx->hnsw_delta_entries[ctx->hnsw_delta_entry_count++] = slot;
+  if (ctx->hnsw_index && ctx->hnsw_delta_pos[slot] < 0) {
+    int pos = ctx->hnsw_delta_entry_count++;
+    ctx->hnsw_delta_entries[pos] = slot;
+    ctx->hnsw_delta_pos[slot] = pos;
   }
 }
 
@@ -460,7 +479,10 @@ static void vub_maybe_compact_hnsw(vub_ctx_t *ctx) {
   if (threshold > cap) {
     threshold = cap;
   }
-  if (ctx->hnsw_delta_nodes >= threshold) {
+  int churn = ctx->hnsw_delta_nodes <= INT_MAX - ctx->hnsw_stale_nodes
+                  ? ctx->hnsw_delta_nodes + ctx->hnsw_stale_nodes
+                  : INT_MAX;
+  if (churn >= threshold) {
     /* opportunistic rebuild; on OOM the live delta queue remains valid */
     (void)vub_rebuild_hnsw(ctx);
   }
@@ -550,20 +572,24 @@ vub_ctx_t *vub_init(const vub_config_t *config) {
       vub_id_table_create(config->max_entries, &ctx->id_table_capacity);
   ctx->hnsw_delta_entries =
       malloc((size_t)config->max_entries * sizeof(*ctx->hnsw_delta_entries));
-  ctx->hnsw_delta_queued =
-      calloc((size_t)config->max_entries, sizeof(*ctx->hnsw_delta_queued));
+  ctx->hnsw_delta_pos =
+      malloc((size_t)config->max_entries * sizeof(*ctx->hnsw_delta_pos));
   ctx->arena = vub_arena_create(4 * 1024 * 1024);
 
   if (!ctx->entries || !ctx->recency || !ctx->id_table ||
-      !ctx->hnsw_delta_entries || !ctx->hnsw_delta_queued || !ctx->arena) {
+      !ctx->hnsw_delta_entries || !ctx->hnsw_delta_pos || !ctx->arena) {
     vub_arena_destroy(ctx->arena);
-    free(ctx->hnsw_delta_queued);
+    free(ctx->hnsw_delta_pos);
     free(ctx->hnsw_delta_entries);
     free(ctx->id_table);
     free(ctx->entries);
     free(ctx->recency);
     free(ctx);
     return NULL;
+  }
+  int i;
+  for (i = 0; i < config->max_entries; i++) {
+    ctx->hnsw_delta_pos[i] = -1;
   }
 
   return ctx;
@@ -647,6 +673,13 @@ static int vub_delete_internal(vub_ctx_t *ctx, const char *id) {
       vub_inv_snapshot_free(ctx->inv_snapshot);
       ctx->inv_snapshot = new_inv;
     }
+    if (ctx->current_count == 0) {
+      vub_hnsw_index_free(ctx->hnsw_index);
+      ctx->hnsw_index = NULL;
+      vub_reset_hnsw_delta(ctx);
+    } else {
+      vub_maybe_compact_hnsw(ctx);
+    }
   }
   return 0;
 }
@@ -671,7 +704,11 @@ static int vub_populate_segment(vub_ctx_t *ctx, vub_arena_t *arena,
   if (dst->boost == 0.0f) {
     dst->boost = 1.0f;
   }
-  dst->tag[sizeof(dst->tag) - 1] = '\0';
+  memset(dst->tag, 0, sizeof(dst->tag));
+  size_t tag_len = strnlen(src->tag, sizeof(dst->tag) - 1);
+  if (tag_len > 0) {
+    memcpy(dst->tag, src->tag, tag_len);
+  }
   return 0;
 }
 
@@ -1319,6 +1356,13 @@ static int vub_validate_file(const void *data, size_t size, int dimension,
     return 0;
   }
 
+  size_t fixed_seg_bytes =
+      2 * sizeof(float) + 6 * sizeof(int32_t) + sizeof(float) + 32;
+  if ((size_t)dim > (SIZE_MAX - fixed_seg_bytes) / sizeof(float)) {
+    return 0;
+  }
+  size_t seg_bytes = (size_t)dim * sizeof(float) + fixed_seg_bytes;
+
   int32_t i;
   for (i = 0; i < count; i++) {
     int32_t id_len, segment_count, event_count, metadata_size;
@@ -1328,21 +1372,9 @@ static int vub_validate_file(const void *data, size_t size, int dimension,
         !vub_read_bytes(&reader, &event_count, sizeof(event_count)) ||
         !vub_read_bytes(&reader, &metadata_size, sizeof(metadata_size)) ||
         segment_count < 0 || event_count < 0 || metadata_size < 0 ||
-        !vub_skip_array(&reader, (size_t)metadata_size, sizeof(uint8_t))) {
-      return 0;
-    }
-
-    int32_t s;
-    for (s = 0; s < segment_count; s++) {
-      if (!vub_skip_array(&reader, (size_t)dim, sizeof(float)) ||
-          !vub_skip_array(&reader, 2, sizeof(float)) ||
-          !vub_skip_array(&reader, 6, sizeof(int32_t)) ||
-          !vub_skip_array(&reader, 1, sizeof(float)) ||
-          !vub_skip_array(&reader, 32, sizeof(char))) {
-        return 0;
-      }
-    }
-    if (!vub_skip_array(&reader, (size_t)event_count,
+        !vub_skip_array(&reader, (size_t)metadata_size, sizeof(uint8_t)) ||
+        !vub_skip_array(&reader, (size_t)segment_count, seg_bytes) ||
+        !vub_skip_array(&reader, (size_t)event_count,
                         sizeof(uint32_t) + sizeof(float))) {
       return 0;
     }
@@ -1369,7 +1401,9 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
   }
 
   struct stat st;
-  if (fstat(fd, &st) < 0 || st.st_size < (off_t)(4 * sizeof(uint32_t))) {
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+      st.st_size < (off_t)(4 * sizeof(uint32_t)) ||
+      (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
     close(fd);
     return -2;
   }
@@ -1392,10 +1426,15 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
                               (const uint8_t *)map_base + st.st_size};
   uint32_t magic = 0;
   int32_t dim32 = 0, metric32 = 0, count32 = 0;
-  vub_read_bytes(&reader, &magic, sizeof(magic));
-  vub_read_bytes(&reader, &dim32, sizeof(dim32));
-  vub_read_bytes(&reader, &metric32, sizeof(metric32));
-  vub_read_bytes(&reader, &count32, sizeof(count32));
+  if (!vub_read_bytes(&reader, &magic, sizeof(magic)) ||
+      magic != VUB_FILE_MAGIC ||
+      !vub_read_bytes(&reader, &dim32, sizeof(dim32)) ||
+      !vub_read_bytes(&reader, &metric32, sizeof(metric32)) ||
+      !vub_read_bytes(&reader, &count32, sizeof(count32)) ||
+      dim32 != ctx->dimension || metric32 != metric || count32 != count) {
+    munmap(map_base, (size_t)st.st_size);
+    return -4;
+  }
   int dim = (int)dim32;
 
   vub_arena_t *new_arena = vub_arena_create(4 * 1024 * 1024);
@@ -1416,13 +1455,20 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
 
   for (i = 0; i < count; i++) {
     int32_t id_len32 = 0;
-    vub_read_bytes(&reader, &id_len32, sizeof(id_len32));
+    if (!vub_read_bytes(&reader, &id_len32, sizeof(id_len32)) ||
+        id_len32 <= 0) {
+      load_err = -4;
+      goto load_failed;
+    }
     int id_len = (int)id_len32;
 
     char *id = vub_arena_alloc(new_arena, (size_t)id_len + 1);
     if (!id)
       goto load_failed;
-    vub_read_bytes(&reader, id, (size_t)id_len);
+    if (!vub_read_bytes(&reader, id, (size_t)id_len)) {
+      load_err = -4;
+      goto load_failed;
+    }
     id[id_len] = '\0';
     if (id[0] == '\0' || (int)strlen(id) != id_len) {
       load_err = -4;
@@ -1430,9 +1476,13 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
     }
 
     int32_t seg_count32 = 0, ev_count32 = 0, meta_size32 = 0;
-    vub_read_bytes(&reader, &seg_count32, sizeof(seg_count32));
-    vub_read_bytes(&reader, &ev_count32, sizeof(ev_count32));
-    vub_read_bytes(&reader, &meta_size32, sizeof(meta_size32));
+    if (!vub_read_bytes(&reader, &seg_count32, sizeof(seg_count32)) ||
+        !vub_read_bytes(&reader, &ev_count32, sizeof(ev_count32)) ||
+        !vub_read_bytes(&reader, &meta_size32, sizeof(meta_size32)) ||
+        seg_count32 < 0 || ev_count32 < 0 || meta_size32 < 0) {
+      load_err = -4;
+      goto load_failed;
+    }
     int segment_count = (int)seg_count32;
     int event_count = (int)ev_count32;
     int metadata_size = (int)meta_size32;
@@ -1442,7 +1492,10 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
       metadata = vub_arena_alloc(new_arena, (size_t)metadata_size);
       if (!metadata)
         goto load_failed;
-      vub_read_bytes(&reader, metadata, (size_t)metadata_size);
+      if (!vub_read_bytes(&reader, metadata, (size_t)metadata_size)) {
+        load_err = -4;
+        goto load_failed;
+      }
     }
 
     vub_segment_t *segments = NULL;
@@ -1466,21 +1519,27 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
           goto load_failed;
 
         int32_t so = 0, eo = 0, sl = 0, sc = 0, el = 0, ec = 0;
-        vub_read_bytes(&reader, segments[s].vector,
-                       (size_t)dim * sizeof(float));
-        vub_read_bytes(&reader, &segments[s].start_time,
-                       sizeof(segments[s].start_time));
-        vub_read_bytes(&reader, &segments[s].end_time,
-                       sizeof(segments[s].end_time));
-        vub_read_bytes(&reader, &so, sizeof(so));
-        vub_read_bytes(&reader, &eo, sizeof(eo));
-        vub_read_bytes(&reader, &sl, sizeof(sl));
-        vub_read_bytes(&reader, &sc, sizeof(sc));
-        vub_read_bytes(&reader, &el, sizeof(el));
-        vub_read_bytes(&reader, &ec, sizeof(ec));
-        vub_read_bytes(&reader, &segments[s].boost, sizeof(segments[s].boost));
-        vub_read_bytes(&reader, segments[s].tag, sizeof(segments[s].tag));
-        segments[s].tag[sizeof(segments[s].tag) - 1] = '\0';
+        if (!vub_read_bytes(&reader, segments[s].vector,
+                            (size_t)dim * sizeof(float)) ||
+            !vub_read_bytes(&reader, &segments[s].start_time,
+                            sizeof(segments[s].start_time)) ||
+            !vub_read_bytes(&reader, &segments[s].end_time,
+                            sizeof(segments[s].end_time)) ||
+            !vub_read_bytes(&reader, &so, sizeof(so)) ||
+            !vub_read_bytes(&reader, &eo, sizeof(eo)) ||
+            !vub_read_bytes(&reader, &sl, sizeof(sl)) ||
+            !vub_read_bytes(&reader, &sc, sizeof(sc)) ||
+            !vub_read_bytes(&reader, &el, sizeof(el)) ||
+            !vub_read_bytes(&reader, &ec, sizeof(ec)) ||
+            !vub_read_bytes(&reader, &segments[s].boost,
+                            sizeof(segments[s].boost)) ||
+            !vub_read_bytes(&reader, segments[s].tag,
+                            sizeof(segments[s].tag))) {
+          load_err = -4;
+          goto load_failed;
+        }
+        size_t tag_len = strnlen(segments[s].tag, sizeof(segments[s].tag) - 1);
+        memset(segments[s].tag + tag_len, 0, sizeof(segments[s].tag) - tag_len);
 
         segments[s].start_offset = (int)so;
         segments[s].end_offset = (int)eo;
@@ -1527,11 +1586,11 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
         goto load_failed;
 
       for (e = 0; e < event_count; e++) {
-        vub_read_bytes(&reader, &events[e].feature_hash,
-                       sizeof(events[e].feature_hash));
-        vub_read_bytes(&reader, &events[e].timestamp,
-                       sizeof(events[e].timestamp));
-        if (!isfinite(events[e].timestamp)) {
+        if (!vub_read_bytes(&reader, &events[e].feature_hash,
+                            sizeof(events[e].feature_hash)) ||
+            !vub_read_bytes(&reader, &events[e].timestamp,
+                            sizeof(events[e].timestamp)) ||
+            !isfinite(events[e].timestamp)) {
           load_err = -4;
           goto load_failed;
         }
@@ -1558,6 +1617,10 @@ int vub_load(vub_ctx_t *ctx, const char *filepath) {
       goto load_failed;
     }
     loaded_count++;
+  }
+  if (reader.ptr != reader.end) {
+    load_err = -4;
+    goto load_failed;
   }
 
   vub_ctx_t staged = *ctx;
@@ -1608,7 +1671,7 @@ void vub_destroy(vub_ctx_t *ctx) {
   vub_hnsw_index_free(ctx->hnsw_index);
   vub_inv_snapshot_free(ctx->inv_snapshot);
 
-  free(ctx->hnsw_delta_queued);
+  free(ctx->hnsw_delta_pos);
   free(ctx->hnsw_delta_entries);
   free(ctx->id_table);
   free(ctx->entries);
@@ -1689,6 +1752,9 @@ int vub_insert_sequence(vub_ctx_t *ctx, const char *id,
     ctx->published_count = ctx->current_count;
     vub_inv_snapshot_free(ctx->inv_snapshot);
     ctx->inv_snapshot = new_inv;
+    if (ctx->hnsw_stale_nodes > 0) {
+      vub_maybe_compact_hnsw(ctx);
+    }
   }
   return ret;
 }
@@ -2253,6 +2319,17 @@ static vub_graph_candidate_t vub_hnsw_heap_pop(vub_graph_candidate_t *heap,
   return root;
 }
 
+/* drain a worst-first candidate heap into best-first order in O(n log n) */
+static void vub_hnsw_drain_heap_best_first(vub_graph_candidate_t *heap,
+                                           int count, vub_metric_t metric) {
+  int remaining = count;
+  while (remaining > 1) {
+    vub_graph_candidate_t worst =
+        vub_hnsw_heap_pop(heap, &remaining, metric, 0);
+    heap[remaining] = worst;
+  }
+}
+
 static void vub_hnsw_sort_candidates_best_first(vub_graph_candidate_t *items,
                                                 int count,
                                                 vub_metric_t metric) {
@@ -2374,10 +2451,12 @@ static int vub_hnsw_select_heuristic(const vub_hnsw_graph_t *graph,
     int diverse = 1;
     for (j = 0; j < selected_count; j++) {
       int sel_node = out_selected[j].node;
-      float pair_score = vub_hnsw_pair_score(graph, cand_node, sel_node);
-      if (vub_graph_score_better(graph->metric, pair_score, cand_score)) {
-        diverse = 0;
-        break;
+      if (graph->metric != VUB_METRIC_DOT_PRODUCT) {
+        float pair_score = vub_hnsw_pair_score(graph, cand_node, sel_node);
+        if (vub_graph_score_better(graph->metric, pair_score, cand_score)) {
+          diverse = 0;
+          break;
+        }
       }
       if (fabsf(cand_score - out_selected[j].score) <= 1e-6f &&
           vub_hnsw_nodes_identical(graph, cand_node, sel_node)) {
@@ -2498,8 +2577,7 @@ static int vub_hnsw_add_node(vub_hnsw_graph_t *graph, const vub_entry_t *entry,
     if (found <= 0) {
       continue;
     }
-    vub_hnsw_sort_candidates_best_first(workspace->candidates, found,
-                                        graph->metric);
+    vub_hnsw_drain_heap_best_first(workspace->candidates, found, graph->metric);
     vub_graph_candidate_t selected[64];
     int selected_count = vub_hnsw_select_heuristic(graph, workspace->candidates,
                                                    found, out_limit, selected);
@@ -2927,8 +3005,8 @@ int vub_query_hnsw_ef(vub_ctx_t *ctx, const float *query_vector,
     exact_filtered_base = filtered_count <= exact_filter_limit;
   }
   int graph_ef = exact_filtered_base ? 0 : ef_search;
-  if (filter_tag && graph_ef > 0 && graph_ef <= 4096 / 4) {
-    graph_ef *= 4;
+  if (filter_tag && graph_ef > 0) {
+    graph_ef = graph_ef <= 4096 / 4 ? graph_ef * 4 : 4096;
   }
   if (graph_ef > graph_nodes_count) {
     graph_ef = graph_nodes_count;

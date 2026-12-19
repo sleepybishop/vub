@@ -572,13 +572,90 @@ static int result_materialization_oom(void) {
   return okay;
 }
 
+static int tag_padding_and_nonregular_load(const char *dir, const char *path) {
+  vub_ctx_t *c = context(4), *loaded = context(4);
+  if (!c || !loaded) {
+    vub_destroy(c);
+    vub_destroy(loaded);
+    return 0;
+  }
+  float v[2] = {1.0f, 0.0f};
+  vub_segment_t seg = {.vector = v, .boost = 1.0f};
+  memset(seg.tag, 0x5A, sizeof(seg.tag));
+  memcpy(seg.tag, "tag", 4);
+  int okay = vub_insert_segments(c, "padded", &seg, 1, NULL, 0) == 0;
+  vub_entry_t *stored = vub_find(c, "padded");
+  okay &= stored && strcmp(stored->segments[0].tag, "tag") == 0;
+  for (size_t i = 4; okay && i < sizeof(stored->segments[0].tag); i++) {
+    okay &= stored->segments[0].tag[i] == '\0';
+  }
+  okay &= vub_save(c, path) == 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    okay = 0;
+  } else {
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+      if (ch == 0x5A) {
+        okay = 0;
+        break;
+      }
+    }
+    fclose(f);
+  }
+  okay &= vub_load(loaded, path) == 0 && vub_find(loaded, "padded") != NULL;
+  okay &= vub_load(loaded, dir) == -2 && vub_count(loaded) == 1 &&
+          vub_find(loaded, "padded") != NULL;
+  vub_destroy(loaded);
+  vub_destroy(c);
+  return okay;
+}
+
+static int stale_delete_and_delta_churn(void) {
+  vub_config_t cfg = {.dimension = 2,
+                      .max_entries = 64,
+                      .metric = VUB_METRIC_EUCLIDEAN,
+                      .hnsw_m = 4,
+                      .hnsw_ef_construction = 16,
+                      .hnsw_ef_search = 16,
+                      .hnsw_delta_limit = 8};
+  vub_ctx_t *c = vub_init(&cfg);
+  if (!c) {
+    return 0;
+  }
+  int okay = 1;
+  for (int i = 0; i < 16 && okay; i++) {
+    char id[32];
+    snprintf(id, sizeof(id), "d_%d", i);
+    okay &= insert(c, id, (float)i) == 0;
+  }
+  okay &= vub_compact_index(c) == 0 && vub_pending_hnsw_nodes(c) == 0;
+  /* tail deletes leave hnsw_delta_nodes at 0 while accumulating stale nodes */
+  for (int i = 15; i >= 6 && okay; i--) {
+    char id[32];
+    snprintf(id, sizeof(id), "d_%d", i);
+    okay &= vub_delete(c, id) == 0;
+  }
+  okay &= vub_count(c) == 6 && query(c, 1, "d_5", 5.0f);
+  /* delete remaining entries and confirm empty graph returns cleanly */
+  for (int i = 5; i >= 0 && okay; i--) {
+    char id[32];
+    snprintf(id, sizeof(id), "d_%d", i);
+    okay &= vub_delete(c, id) == 0;
+  }
+  okay &= vub_count(c) == 0 && vub_pending_hnsw_nodes(c) == 0 &&
+          query(c, 1, NULL, 0.0f);
+  vub_destroy(c);
+  return okay;
+}
+
 int main(void) {
   char directory[] = "/tmp/vub-regressions-XXXXXX";
   if (!mkdtemp(directory))
     return 1;
   char path[256];
   snprintf(path, sizeof(path), "%s/state.bin", directory);
-  printf("1..11\n");
+  printf("1..13\n");
   check(delta_reuse(),
         "delta queue stays unique and bounded through slot reuse");
   check(colliding_ids(), "ID collisions remain findable after moving entries");
@@ -601,6 +678,10 @@ int main(void) {
       "arena enforces 16-byte alignment, rejects overflow, and rewinds pages");
   check(result_materialization_oom(),
         "result materialization OOM frees partial results and returns -2");
+  check(tag_padding_and_nonregular_load(directory, path),
+        "tag padding is zeroed on store/save and load rejects directories");
+  check(stale_delete_and_delta_churn(),
+        "tail deletions compact stale graphs and release empty HNSW indexes");
   unlink(path);
   rmdir(directory);
   return failures != 0;
