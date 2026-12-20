@@ -71,8 +71,13 @@ src/vub_test_concurrency: src/vub_test_concurrency.o $(LIBVUB)
 src/vub_test_search: src/vub_test_search.o $(LIBVUB)
 	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
-src/vub_test_regressions: src/vub_test_regressions.o $(LIBVUB)
-	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS) -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=fdopen -Wl,--wrap=fflush
+# Redirect libc calls only in the regression build. Apple's linker lacks --wrap.
+src/%.fault.o: src/%.c src/vub_test_faults.h $(TS_STAMP)
+	$(CC) $(BUILD_CFLAGS) -DVUB_TEST_FAULTS -include src/vub_test_faults.h -c $< -o $@
+
+src/vub_test_regressions: src/vub_test_regressions.o src/vub_engine.fault.o \
+                          src/vub_arena.fault.o src/vub_math.o
+	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)
 
 src/vub_test_support: src/vub_test_support.o $(LIBVUB) deps/vex/libvex.a
 	$(CC) $(BUILD_CFLAGS) $^ -o $@ $(BUILD_LDFLAGS)

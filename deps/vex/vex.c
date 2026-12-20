@@ -1,4 +1,5 @@
 #include "vex_internal.h"
+#include "vex_platform.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -531,32 +532,9 @@ int vex_parse_code(const char *filepath, int dimension, vex_segment_t *segments,
   return seg_count;
 }
 
-static int create_cloexec_pipe(int p[2]) {
-#if (defined(__linux__) && defined(_GNU_SOURCE)) ||                            \
-    ((defined(__FreeBSD__) || defined(__OpenBSD__) ||                          \
-      defined(__DragonFly__)) &&                                               \
-     defined(__BSD_VISIBLE) && __BSD_VISIBLE) ||                               \
-    (defined(__NetBSD__) && defined(_NETBSD_SOURCE))
-  return pipe2(p, O_CLOEXEC);
-#else
-  if (pipe(p) < 0) {
-    return -1;
-  }
-  if (fcntl(p[0], F_SETFD, FD_CLOEXEC) < 0 ||
-      fcntl(p[1], F_SETFD, FD_CLOEXEC) < 0) {
-    int saved = errno;
-    close(p[0]);
-    close(p[1]);
-    errno = saved;
-    return -1;
-  }
-  return 0;
-#endif
-}
-
 FILE *vex_safe_popen_read(char *const argv[], pid_t *pid_out) {
   int p[2];
-  if (create_cloexec_pipe(p) < 0)
+  if (vex_cloexec_pipe(p) < 0)
     return NULL;
 
   pid_t pid = fork();

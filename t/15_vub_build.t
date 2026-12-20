@@ -51,6 +51,9 @@ sub build_fixture {
     close $pipe;
     my $status = $?;
     diag($output) if $status;
+    # The make shipped with macOS compares mtimes in whole seconds.
+    # Keep the next source edit or configuration change after this build.
+    sleep 1 if $^O eq 'darwin';
     return wantarray ? ($status == 0, $output) : $status == 0;
 }
 sub executable_value {

@@ -1,4 +1,5 @@
 #include "vex_internal.h"
+#include "vex_platform.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -40,15 +41,36 @@ static int is_function_start(const char *line) {
   return *p == '>' && *(p + 1) == ':';
 }
 
+/* LLVM objdump rejects "--". Use an absolute pathname so filenames cannot
+ * be parsed as options or response files. */
+static FILE *open_objdump(const char *filepath, int lines, pid_t *pid) {
+  char *path = realpath(filepath, NULL);
+  if (!path) {
+    return NULL;
+  }
+  char *argv[6] = {"objdump", "-d"};
+  int n = 2;
+  if (lines) {
+    argv[n++] = "-l";
+#ifdef __APPLE__
+    /* On arm64 an ltmp label can otherwise hide the first function. */
+    argv[n++] = "--show-all-symbols";
+#endif
+  }
+  argv[n] = path;
+  FILE *f = vex_safe_popen_read(argv, pid);
+  free(path);
+  return f;
+}
+
 /* parse raw object file (.o) using objdump disassembly */
 int vex_parse_code_object(const char *filepath, int dimension,
                           vex_segment_t *segments, int max_segments) {
   if (!vex_valid_parse_args(filepath, dimension, segments, max_segments)) {
     return -1;
   }
-  char *argv[] = {"objdump", "-d", "--", (char *)filepath, NULL};
   pid_t pid = -1;
-  FILE *f = vex_safe_popen_read(argv, &pid);
+  FILE *f = open_objdump(filepath, 0, &pid);
   if (!f) {
     return -1;
   }
@@ -740,6 +762,56 @@ static int parse_objdump_dwarf_loc(const char *line, char *file_out,
   return 1;
 }
 
+/* Decode named Rust v0 functions in a crate or module. As for legacy symbols,
+ * group generic instantiations by their base path. Keep other forms raw. */
+static int rust_demangle_v0_path(const char *raw, char *out, size_t out_size) {
+  if (strncmp(raw, "_R", 2) != 0)
+    return 0;
+  const char *p = raw + 2;
+  int generic = *p == 'I';
+  if (generic)
+    p++;
+  if (strncmp(p, "Nv", 2) != 0)
+    return 0;
+  p += 2;
+  size_t parts = 2; /* crate and function */
+  while (strncmp(p, "Nt", 2) == 0) {
+    parts++;
+    p += 2;
+  }
+  if (*p++ != 'C')
+    return 0;
+
+  const char *end = raw + strlen(raw);
+  size_t used = 0;
+  for (size_t i = 0; i < parts; i++) {
+    if (*p == 's') { /* base-62 disambiguator */
+      p++;
+      while (isalnum((unsigned char)*p))
+        p++;
+      if (*p++ != '_')
+        return 0;
+    }
+    if (!isdigit((unsigned char)*p))
+      return 0;
+    char *next;
+    unsigned long len = strtoul(p, &next, 10);
+    p = next + (*next == '_');
+    if (!len || len > (size_t)(end - p) ||
+        len + (i ? 2 : 0) >= out_size - used)
+      return 0;
+    if (i) {
+      out[used++] = ':';
+      out[used++] = ':';
+    }
+    memcpy(out + used, p, len);
+    used += len;
+    p += len;
+  }
+  out[used] = '\0';
+  return generic ? strchr(p, 'E') != NULL : p == end;
+}
+
 /* demangle Rust legacy _ZN...17h<16-hex>E symbols, stripping the trailing
  * monomorphization hash so generic instantiations share a clean base name */
 static int rust_demangle_legacy(const char *raw, char *out, size_t out_size) {
@@ -965,9 +1037,8 @@ int vex_extract_object_units(const char *filepath, int dimension,
   elf_sym_table_t syms;
   elf_load_sym_extents(filepath, &syms);
 
-  char *argv[] = {"objdump", "-d", "-l", "--", (char *)filepath, NULL};
   pid_t pid = -1;
-  FILE *f = vex_safe_popen_read(argv, &pid);
+  FILE *f = open_objdump(filepath, 1, &pid);
   if (!f) {
     elf_sym_table_free(&syms);
     return -1;
@@ -994,10 +1065,9 @@ int vex_extract_object_units(const char *filepath, int dimension,
   struct stat obj_st;
   if (stat(filepath, &obj_st) == 0) {
     has_obj_mt = 1;
-    obj_mt = (int64_t)obj_st.st_mtim.tv_sec * 1000000000LL +
-             (int64_t)obj_st.st_mtim.tv_nsec;
+    obj_mt = vex_mtime_ns(&obj_st);
   }
-  int obj_stale = 0;
+  int obj_stale = 0, macho = 0;
   char last_checked_file[PATH_MAX] = {0};
   char *line = NULL;
   size_t line_cap = 0;
@@ -1010,6 +1080,7 @@ int vex_extract_object_units(const char *filepath, int dimension,
       break;
     }
     if (mrc > 0) {
+      macho = strstr(line, "file format mach-o") != NULL;
       if (has_active && unit_count < max_units) {
         int rc =
             flush_obj_function(insns, insn_count, fn_start, fn_sym_size,
@@ -1067,6 +1138,14 @@ int vex_extract_object_units(const char *filepath, int dimension,
     uint64_t addr = 0;
     char next_name[4096];
     if (parse_objdump_fn_header(line, &addr, next_name, sizeof(next_name))) {
+      if (macho && has_active && addr == fn_start &&
+          strncmp(next_name, "ltmp", 4) == 0) {
+        continue;
+      }
+      /* Mach-O adds a leading underscore to C and Rust linkage names. */
+      if (macho && next_name[0] == '_') {
+        memmove(next_name, next_name + 1, strlen(next_name));
+      }
       uint64_t next_size = 0;
       int next_is_func = 0;
       elf_lookup_sym_info(&syms, cur_member, cur_section, addr, next_name,
@@ -1093,7 +1172,8 @@ int vex_extract_object_units(const char *filepath, int dimension,
       fn_start = addr;
       fn_sym_size = next_size;
       char demangled[4096];
-      if (rust_demangle_legacy(next_name, demangled, sizeof(demangled))) {
+      if (rust_demangle_legacy(next_name, demangled, sizeof(demangled)) ||
+          rust_demangle_v0_path(next_name, demangled, sizeof(demangled))) {
         snprintf(fn_name, sizeof(fn_name), "%.*s", (int)(sizeof(fn_name) - 1),
                  demangled);
         fn_sym_hash = elf_sym_base_hash(demangled);
@@ -1114,18 +1194,21 @@ int vex_extract_object_units(const char *filepath, int dimension,
     if (!has_active) {
       continue;
     }
-    if (parse_objdump_dwarf_fn(line, cur_dwarf_fn, sizeof(cur_dwarf_fn))) {
+    /* LLVM objdump prints source locations as comments. */
+    const char *debug_line = strncmp(line, "; ", 2) == 0 ? line + 2 : line;
+    if (parse_objdump_dwarf_fn(debug_line, cur_dwarf_fn,
+                               sizeof(cur_dwarf_fn))) {
       continue;
     }
     char loc_file[PATH_MAX];
     int loc_line = 0;
-    if (parse_objdump_dwarf_loc(line, loc_file, sizeof(loc_file), &loc_line)) {
+    if (parse_objdump_dwarf_loc(debug_line, loc_file, sizeof(loc_file),
+                                &loc_line)) {
       if (has_obj_mt && !obj_stale &&
           strcmp(loc_file, last_checked_file) != 0) {
         struct stat src_st;
         if (stat(loc_file, &src_st) == 0) {
-          int64_t src_mt = (int64_t)src_st.st_mtim.tv_sec * 1000000000LL +
-                           (int64_t)src_st.st_mtim.tv_nsec;
+          int64_t src_mt = vex_mtime_ns(&src_st);
           if (src_mt > obj_mt) {
             obj_stale = 1;
           }

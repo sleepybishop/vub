@@ -1,4 +1,5 @@
 #include "vex.h"
+#include "vex_platform.h"
 #include "vub_engine.h"
 #include "vub_math.h"
 #include <ctype.h>
@@ -1528,8 +1529,7 @@ static void parse_clang_depfile(const char *dep_path, const char *base_dir,
     deps[count].path = copy;
     deps[count].dev = (uint64_t)st.st_dev;
     deps[count].ino = (uint64_t)st.st_ino;
-    deps[count].mtime_ns =
-        (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    deps[count].mtime_ns = vex_mtime_ns(&st);
     deps[count].size = (int64_t)st.st_size;
     count++;
   }
@@ -1548,8 +1548,7 @@ static int file_deps_valid(const file_rec_t *fr) {
     if (stat(fr->deps[i].path, &st) != 0 || !S_ISREG(st.st_mode)) {
       return 0;
     }
-    int64_t mt =
-        (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    int64_t mt = vex_mtime_ns(&st);
     if ((uint64_t)st.st_dev != fr->deps[i].dev ||
         (uint64_t)st.st_ino != fr->deps[i].ino || mt != fr->deps[i].mtime_ns ||
         (int64_t)st.st_size != fr->deps[i].size) {
@@ -1648,7 +1647,7 @@ static void diagnose_clang_fallback(const char *path,
   argv[ac] = NULL;
 
   int pfd[2];
-  if (pipe2(pfd, O_CLOEXEC) < 0) {
+  if (vex_cloexec_pipe(pfd) < 0) {
     free(argv);
     return;
   }
@@ -2064,8 +2063,7 @@ static uint64_t fnv1a_str(uint64_t h, const char *s) {
 
 static void hash_file_meta(const char *path, const struct stat *st,
                            uint64_t *hash) {
-  int64_t hmt =
-      (int64_t)st->st_mtim.tv_sec * 1000000000LL + (int64_t)st->st_mtim.tv_nsec;
+  int64_t hmt = vex_mtime_ns(st);
   int64_t hsz = (int64_t)st->st_size;
   *hash = fnv1a_str(*hash, path);
   *hash = fnv1a_bytes(*hash, &hmt, sizeof(hmt));
@@ -2561,8 +2559,7 @@ static int corpus_build(corpus_t *c, const cli_opts_t *opts, char *const *paths,
     if (stat(fp, &st) != 0) {
       continue;
     }
-    int64_t mtime_ns =
-        (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    int64_t mtime_ns = vex_mtime_ns(&st);
     int64_t fsize = (int64_t)st.st_size;
     int untrackable_deps = 0;
     uint64_t compile_hash =
@@ -5045,7 +5042,7 @@ static int cmd_sketch(const corpus_t *c, const cli_opts_t *opts,
 /* resolve git repository root for canonical diff path matching */
 static int git_repo_root(char *out, size_t out_size) {
   int pfd[2];
-  if (pipe2(pfd, O_CLOEXEC) < 0) {
+  if (vex_cloexec_pipe(pfd) < 0) {
     return -1;
   }
   pid_t pid = fork();
@@ -5193,7 +5190,7 @@ static int cmd_diff_check(const corpus_t *c, const cli_opts_t *opts,
     return 1;
   }
   int pfd[2];
-  if (pipe2(pfd, O_CLOEXEC) < 0) {
+  if (vex_cloexec_pipe(pfd) < 0) {
     return 1;
   }
   pid_t pid = fork();
@@ -5593,7 +5590,7 @@ static int cmd_diff_check(const corpus_t *c, const cli_opts_t *opts,
 }
 
 /* binary and LLVM IR semantic clone commands */
-static int is_elf_or_archive(const char *path) {
+static int is_object_or_archive(const char *path) {
   FILE *f = fopen(path, "rb");
   if (!f) {
     return 0;
@@ -5603,6 +5600,10 @@ static int is_elf_or_archive(const char *path) {
   fclose(f);
   if (n >= 4 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' &&
       hdr[3] == 'F') {
+    return 1;
+  }
+  /* Little-endian 64-bit Mach-O objects on Intel and Apple Silicon. */
+  if (n >= 4 && memcmp(hdr, "\xcf\xfa\xed\xfe", 4) == 0) {
     return 1;
   }
   if (n >= 8 &&
@@ -5700,7 +5701,7 @@ static int corpus_build_binary(corpus_t *c, const cli_opts_t *opts,
   for (i = 0; i < pl.count; i++) {
     const char *fp = pl.paths[i];
     int is_source = is_c_cpp_file(fp);
-    int is_object = !is_source && is_elf_or_archive(fp);
+    int is_object = !is_source && is_object_or_archive(fp);
     int n;
   retry_binary:
     n = -1;

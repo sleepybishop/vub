@@ -1,5 +1,6 @@
 #include "vub_arena.h"
 #include "vub_engine.h"
+#include "vub_test_faults.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -18,17 +19,15 @@ static void check(int okay, const char *message) {
 
 /* fail every allocation boundary in turn without changing production APIs */
 static int fail_allocation, allocation_count;
-void *__real_malloc(size_t);
-void *__real_calloc(size_t, size_t);
-void *__wrap_malloc(size_t n) {
+void *vub_test_malloc(size_t n) {
   if (fail_allocation && ++allocation_count == fail_allocation)
     return NULL;
-  return __real_malloc(n);
+  return malloc(n);
 }
-void *__wrap_calloc(size_t n, size_t s) {
+void *vub_test_calloc(size_t n, size_t s) {
   if (fail_allocation && ++allocation_count == fail_allocation)
     return NULL;
-  return __real_calloc(n, s);
+  return calloc(n, s);
 }
 static void fail_at(int n) {
   allocation_count = 0;
@@ -40,18 +39,14 @@ static int io_failure, observed_fd = -1, observed_closes;
 static int synchronize_saves, opened_saves;
 static pthread_mutex_t save_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t save_cond = PTHREAD_COND_INITIALIZER;
-FILE *__real_fdopen(int, const char *);
-int __real_fclose(FILE *);
-int __real_fflush(FILE *);
-int __real_fsync(int);
-FILE *__wrap_fdopen(int fd, const char *mode) {
+FILE *vub_test_fdopen(int fd, const char *mode) {
   if (io_failure)
     observed_fd = fd;
   if (io_failure == 3) {
     errno = ENOMEM;
     return NULL;
   }
-  FILE *f = __real_fdopen(fd, mode);
+  FILE *f = fdopen(fd, mode);
   if (synchronize_saves && f) {
     pthread_mutex_lock(&save_mutex);
     opened_saves++;
@@ -62,29 +57,29 @@ FILE *__wrap_fdopen(int fd, const char *mode) {
   }
   return f;
 }
-int __wrap_fclose(FILE *f) {
+int vub_test_fclose(FILE *f) {
   if (io_failure)
     observed_closes++;
-  int rc = __real_fclose(f);
+  int rc = fclose(f);
   if (io_failure == 4) {
     errno = EIO;
     return EOF;
   }
   return rc;
 }
-int __wrap_fflush(FILE *f) {
+int vub_test_fflush(FILE *f) {
   if (io_failure == 2) {
     errno = ENOSPC;
     return EOF;
   }
-  return __real_fflush(f);
+  return fflush(f);
 }
-int __wrap_fsync(int fd) {
+int vub_test_fsync(int fd) {
   if (io_failure == 1) {
     errno = EIO;
     return -1;
   }
-  return __real_fsync(fd);
+  return fsync(fd);
 }
 
 static vub_ctx_t *context(int capacity) {
